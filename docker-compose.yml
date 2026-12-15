@@ -57,6 +57,7 @@ services:
     environment:
       GATEWAY_URL: http://gateway:8080
       GATEWAY_SECRET: ${GATEWAY_SECRET:?run ./install.sh to generate GATEWAY_SECRET}
+      MERCURE_PUBLISHER_JWT_KEY: ${MERCURE_PUBLISHER_JWT_KEY:?run ./install.sh to generate MERCURE_PUBLISHER_JWT_KEY}
       DASHBOARD_ADMINS: ${DASHBOARD_ADMINS:-}
       DASHBOARD_LOGO: ${DASHBOARD_LOGO:-}
       DASHBOARD_LOGO_LINK: ${DASHBOARD_LOGO_LINK:-}
@@ -73,6 +74,25 @@ services:
       traefik.http.routers.review-dashboard.entrypoints: websecure
       traefik.http.routers.review-dashboard.middlewares: review-auth@file
       traefik.http.services.review-dashboard.loadbalancer.server.port: "8080"
+
+  # Live updates: follows the container events of the gateway and publishes them to the Mercure
+  # hub in the dashboard (/.well-known/mercure), which pushes them to every open dashboard.
+  # Same image as the dashboard, no Docker access of its own.
+  events:
+    build: ./dashboard
+    restart: unless-stopped
+    command: ["php", "bin/console", "app:publish-events", "-v"]
+    environment:
+      GATEWAY_URL: http://gateway:8080
+      GATEWAY_SECRET: ${GATEWAY_SECRET:?run ./install.sh to generate GATEWAY_SECRET}
+      MERCURE_URL: http://dashboard:8080/.well-known/mercure
+      MERCURE_PUBLISHER_JWT_KEY: ${MERCURE_PUBLISHER_JWT_KEY:?run ./install.sh to generate MERCURE_PUBLISHER_JWT_KEY}
+    healthcheck:
+      disable: true
+    depends_on: [gateway, dashboard]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [gateway]
 
   oauth2-proxy:
     profiles: [oidc]

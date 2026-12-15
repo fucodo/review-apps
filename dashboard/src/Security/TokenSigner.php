@@ -43,9 +43,19 @@ final class TokenSigner
             $claims['card'] = $card->toArray();
         }
 
-        $data = self::encode(['alg' => 'HS256', 'typ' => 'JWT']).'.'.self::encode($claims);
+        return self::jwt($claims, $this->secret);
+    }
 
-        return $data.'.'.self::b64(hash_hmac('sha256', $data, $this->secret, true));
+    /**
+     * Encodes and signs (HS256) any claims, e.g. Mercure publisher tokens (type "at+jwt").
+     *
+     * @param array<string, mixed> $claims
+     */
+    public static function jwt(array $claims, string $secret, string $type = 'JWT'): string
+    {
+        $data = self::encode(['alg' => 'HS256', 'typ' => $type]).'.'.self::encode($claims);
+
+        return $data.'.'.self::b64(hash_hmac('sha256', $data, $secret, true));
     }
 
     /**

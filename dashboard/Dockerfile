@@ -16,12 +16,9 @@ RUN printf 'opcache.validate_timestamps=0\nopcache.preload=/app/config/preload.p
  # Port 8080 needs no capability, so run as www-data without one
  && setcap -r /usr/local/bin/frankenphp \
  && chown -R www-data:www-data /config/caddy /data/caddy
-# Plain HTTP on :8080 behind Traefik (no automatic HTTPS), no admin API
-# Live log streams keep a request open and occupy a PHP thread each, so threads grow on demand
-ENV SERVER_NAME=:8080 \
-    CADDY_GLOBAL_OPTIONS="admin off" \
-    FRANKENPHP_CONFIG="max_threads 64" \
-    APP_ENV=prod APP_DEBUG=0
+# Plain HTTP on :8080 behind Traefik, Mercure hub, thread limit: see Caddyfile
+COPY Caddyfile /etc/frankenphp/Caddyfile
+ENV APP_ENV=prod APP_DEBUG=0
 WORKDIR /app
 COPY --from=vendor --chown=www-data:www-data /app /app
 RUN install -d -o www-data -g www-data /app/var

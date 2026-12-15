@@ -11,6 +11,7 @@ declare(strict_types=1);
  *   GET  /containers            scope "list"   all review containers (slimmed down)
  *   GET  /logs?container=NAME   scope "logs"   logs of one container of the card (like `docker logs -t`)
  *   GET  /logs/stream?…         scope "logs"   new log lines as they arrive (like `docker logs -f`), NDJSON
+ *   GET  /events                scope "events" container events of review containers (like `docker events`), NDJSON
  *   POST /stop                  scope "stop"   stops all containers of the card
  *   POST /start                 scope "start"  starts all containers of the card (services first)
  *   GET  /health                no token
@@ -404,43 +405,39 @@ function handle_logs(array $claims): never
     ]);
 }
 
+// --- Streams -------------------------------------------------------------------------------
+
 /**
- * Live log stream (Docker follow=1) as NDJSON, one object per line:
- *   {"lines": [...]}            new log lines
- *   {"ping": true}              keep-alive every few seconds
- *   {"end": "reason", ...}      the stream ends (container stopped, time limit, token expiry)
- * Without "since" only new lines are sent; the client loads the history via /logs first.
+ * Starts an NDJSON response and returns the function sending one message (one JSON line).
  */
-function handle_logs_stream(array $claims): never
+function stream_begin(): Closure
 {
-    $container = requested_container(card_from_claims($claims));
-    $since = requested_since();
-    $tty = (bool) ($container['Config']['Tty'] ?? false);
-
-    $query = ['stdout' => '1', 'stderr' => '1', 'timestamps' => '1', 'follow' => '1'];
-    if (null !== $since) {
-        $query += ['since' => sprintf('%d.%09d', ...$since), 'tail' => 'all'];
-    } else {
-        $query['tail'] = '0';
-    }
-    $deadline = min(time() + STREAM_MAX_SECONDS, (int) $claims['exp']);
-
     set_time_limit(0);
     http_response_code(200);
     header('Content-Type: application/x-ndjson');
     header('Cache-Control: no-store');
     header('X-Accel-Buffering: no');
 
-    $send = static function (array $message): void {
+    return static function (array $message): void {
         echo json_encode($message, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_INVALID_UTF8_SUBSTITUTE), "\n";
         flush();
     };
-    $send(['container' => ltrim($container['Name'] ?? '', '/'), 'state' => $container['State']['Status'] ?? 'unknown']);
+}
 
-    // Docker frames (or raw TTY output) may be split across chunks: only complete ones are parsed
+/**
+ * Follows a streaming Docker API response until it ends, the deadline passes or the client goes
+ * away, and sends {"ping": true} every few seconds meanwhile. $consume gets the received bytes
+ * by reference and removes what it could process, so partial messages wait for the next chunk.
+ *
+ * @param callable(string &$buffer): void $consume
+ *
+ * @return ?string why the stream ended: "eof", "time limit", a Docker error, null if the client left
+ */
+function follow_docker(string $path, array $query, int $deadline, Closure $send, callable $consume): ?string
+{
     $buffer = '';
     $status = 0;
-    $ch = curl_init('http://docker/containers/'.rawurlencode($container['Id']).'/logs?'.http_build_query($query));
+    $ch = curl_init('http://docker'.$path.'?'.http_build_query($query));
     curl_setopt_array($ch, [
         \CURLOPT_UNIX_SOCKET_PATH => SOCKET,
         \CURLOPT_HEADERFUNCTION => static function ($ch, string $header) use (&$status): int {
@@ -450,33 +447,12 @@ function handle_logs_stream(array $claims): never
 
             return \strlen($header);
         },
-        \CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$buffer, &$status, $tty, $since, $send): int {
+        \CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$buffer, &$status, $consume): int {
             $buffer .= $chunk;
-            if (200 !== $status) {
-                return \strlen($chunk); // error body, read after the transfer
-            }
-            if ($tty) {
-                $end = strrpos($buffer, "\n");
-                if (false === $end) {
-                    return \strlen($chunk);
-                }
-                $complete = substr($buffer, 0, $end + 1);
-                $buffer = substr($buffer, $end + 1);
-            } else {
-                $offset = 0;
-                while (\strlen($buffer) - $offset >= 8) {
-                    $size = unpack('N', $buffer, $offset + 4)[1];
-                    if (\strlen($buffer) - $offset < 8 + $size) {
-                        break;
-                    }
-                    $offset += 8 + $size;
-                }
-                $complete = substr($buffer, 0, $offset);
-                $buffer = substr($buffer, $offset);
-            }
-            $lines = newer_than(parse_logs($complete, $tty), $since);
-            if ($lines) {
-                $send(['lines' => $lines]);
+            if (200 === $status) {
+                $consume($buffer);
+            } elseif (\strlen($buffer) > 65536) {
+                return 0; // error bodies are small
             }
 
             return \strlen($chunk);
@@ -490,7 +466,7 @@ function handle_logs_stream(array $claims): never
     do {
         curl_multi_exec($multi, $active);
         if (!$active) {
-            $end = 200 === $status ? 'container stopped' : 'Docker API: '.(json_decode($buffer, true)['message'] ?? 'HTTP '.$status);
+            $end = 200 === $status ? 'eof' : 'Docker API: '.(json_decode($buffer, true)['message'] ?? 'HTTP '.$status);
             break;
         }
         curl_multi_select($multi, 1.0);
@@ -506,6 +482,118 @@ function handle_logs_stream(array $claims): never
 
     curl_multi_remove_handle($multi, $ch);
     curl_multi_close($multi);
+
+    return $end;
+}
+
+/**
+ * Live log stream (Docker follow=1) as NDJSON, one object per line:
+ *   {"container": "…", "state": "running"}   first line
+ *   {"lines": [...]}                           new log lines
+ *   {"ping": true}                             keep-alive every few seconds
+ *   {"end": "reason"}                          the stream ends (container stopped, time limit, token expiry)
+ * Without "since" only new lines are sent; the client loads the history via /logs first.
+ */
+function handle_logs_stream(array $claims): never
+{
+    $container = requested_container(card_from_claims($claims));
+    $since = requested_since();
+    $tty = (bool) ($container['Config']['Tty'] ?? false);
+
+    $query = ['stdout' => '1', 'stderr' => '1', 'timestamps' => '1', 'follow' => '1'];
+    if (null !== $since) {
+        $query += ['since' => sprintf('%d.%09d', ...$since), 'tail' => 'all'];
+    } else {
+        $query['tail'] = '0';
+    }
+
+    $send = stream_begin();
+    $send(['container' => ltrim($container['Name'] ?? '', '/'), 'state' => $container['State']['Status'] ?? 'unknown']);
+
+    // Docker frames (or raw TTY output) may be split across chunks: only complete ones are parsed
+    $end = follow_docker(
+        '/containers/'.rawurlencode($container['Id']).'/logs',
+        $query,
+        min(time() + STREAM_MAX_SECONDS, (int) $claims['exp']),
+        $send,
+        static function (string &$buffer) use ($tty, $since, $send): void {
+            if ($tty) {
+                $cut = strrpos($buffer, "\n");
+                $cut = false === $cut ? 0 : $cut + 1;
+            } else {
+                $cut = 0;
+                while (\strlen($buffer) - $cut >= 8) {
+                    $size = unpack('N', $buffer, $cut + 4)[1];
+                    if (\strlen($buffer) - $cut < 8 + $size) {
+                        break;
+                    }
+                    $cut += 8 + $size;
+                }
+            }
+            if (0 === $cut) {
+                return;
+            }
+            $lines = newer_than(parse_logs(substr($buffer, 0, $cut), $tty), $since);
+            $buffer = substr($buffer, $cut);
+            if ($lines) {
+                $send(['lines' => $lines]);
+            }
+        },
+    );
+
+    if (null !== $end) {
+        $send(['end' => 'eof' === $end ? 'container stopped' : $end]);
+    }
+    exit;
+}
+
+/** Docker container events that change what the dashboard shows. */
+const DASHBOARD_EVENTS = ['create', 'start', 'restart', 'die', 'stop', 'kill', 'pause', 'unpause', 'destroy', 'rename', 'health_status'];
+
+/**
+ * Container events of review containers as NDJSON, see handle_logs_stream() for the format:
+ *   {"event": {"action": "start", "container": "…", "card": {type, project, ref}, "time": 1797…}}
+ * The labels of the event tell which card it belongs to; events of other containers are dropped.
+ */
+function handle_events(array $claims): never
+{
+    $send = stream_begin();
+    $send(['ready' => true]);
+
+    $end = follow_docker(
+        '/events',
+        ['filters' => json_encode(['type' => ['container'], 'event' => DASHBOARD_EVENTS])],
+        min(time() + STREAM_MAX_SECONDS, (int) $claims['exp']),
+        $send,
+        static function (string &$buffer) use ($send): void {
+            $cut = strrpos($buffer, "\n");
+            if (false === $cut) {
+                return;
+            }
+            $events = explode("\n", substr($buffer, 0, $cut));
+            $buffer = substr($buffer, $cut + 1);
+            foreach ($events as $json) {
+                $event = json_decode($json, true);
+                if (!\is_array($event)) {
+                    continue;
+                }
+                $labels = $event['Actor']['Attributes'] ?? [];
+                $type = 'branch' === ($labels['review.type'] ?? 'mr') ? 'branch' : 'mr';
+                $ref = 'branch' === $type ? ($labels['review.branch'] ?? '') : (string) (int) ($labels['review.mr'] ?? 0);
+                if ('' === $ref || '0' === $ref) {
+                    continue; // not a review container
+                }
+                $send(['event' => [
+                    // "health_status: healthy" → "health_status"
+                    'action' => explode(':', (string) ($event['Action'] ?? ''))[0],
+                    'container' => (string) ($labels['name'] ?? ''),
+                    'card' => ['type' => $type, 'project' => (string) ($labels['review.project'] ?? ''), 'ref' => $ref],
+                    'time' => (int) ($event['timeNano'] ?? 0),
+                ]]);
+            }
+        },
+    );
+
     if (null !== $end) {
         $send(['end' => $end]);
     }
@@ -598,6 +686,7 @@ try {
         })(),
         ['GET', '/logs'] => handle_logs(verify_token(bearer_token(), 'logs')),
         ['GET', '/logs/stream'] => handle_logs_stream(verify_token(bearer_token(), 'logs')),
+        ['GET', '/events'] => handle_events(verify_token(bearer_token(), 'events')),
         ['POST', '/stop'] => handle_control('stop', verify_token(bearer_token(), 'stop')),
         ['POST', '/start'] => handle_control('start', verify_token(bearer_token(), 'start')),
         default => throw new HttpError('Not found', 404),

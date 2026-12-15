@@ -1,0 +1,32 @@
+# FrankenPHP: plain HTTP on :8080 behind Traefik, Symfony in public/, Mercure hub for live updates.
+{
+	skip_install_trust
+	admin off
+	frankenphp {
+		# Live log streams keep a request open and occupy a PHP thread each
+		max_threads 64
+	}
+}
+
+:8080 {
+	root public/
+
+	# Mercure hub at /.well-known/mercure (same origin as the dashboard, so behind review-auth).
+	# Only the events service can publish (JWT signed with MERCURE_PUBLISHER_JWT_KEY). Subscribing
+	# needs no token: the updates only say "environment X changed", the page then reloads the
+	# data through the normal API, and the hub is only reachable through the dashboard's login.
+	mercure {
+		issuer review-events {
+			publisher {
+				jwt {env.MERCURE_PUBLISHER_JWT_KEY} HS256
+			}
+		}
+		anonymous
+	}
+
+	# Streams (Mercure, live logs) must not be buffered by compression
+	@compressible not path /.well-known/mercure /api/logs/stream
+	encode @compressible zstd br gzip
+
+	php_server
+}

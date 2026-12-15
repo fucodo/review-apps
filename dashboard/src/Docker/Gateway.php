@@ -70,7 +70,21 @@ final class Gateway
     }
 
     /**
-     * The body of a logStream() response as it arrives.
+     * Opens the gateway's stream of review container events (NDJSON), see handle_events() in
+     * gateway/index.php. It ends after 5 minutes at most, the caller reconnects.
+     */
+    public function eventStream(): ResponseInterface
+    {
+        return $this->client->request('GET', '/events', [
+            'auth_bearer' => $this->tokens->sign('events', null, null, 330),
+            'timeout' => 40,
+            'max_duration' => 340,
+            'buffer' => false,
+        ]);
+    }
+
+    /**
+     * The body of a logStream() or eventStream() response as it arrives.
      *
      * @return \Generator<string>
      *

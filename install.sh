@@ -112,6 +112,12 @@ cmd_install() {
     export GATEWAY_SECRET
     info "Generated GATEWAY_SECRET and stored it in .env"
   fi
+  if [[ -z "${MERCURE_PUBLISHER_JWT_KEY:-}" ]]; then
+    MERCURE_PUBLISHER_JWT_KEY=$(head -c 48 /dev/urandom | base64 | tr -- '+/' '-_' | tr -d '\n=')
+    set_env_value MERCURE_PUBLISHER_JWT_KEY "$MERCURE_PUBLISHER_JWT_KEY"
+    export MERCURE_PUBLISHER_JWT_KEY
+    info "Generated MERCURE_PUBLISHER_JWT_KEY and stored it in .env"
+  fi
   if [[ -n "${DASHBOARD_ADMINS:-}" ]]; then
     if [[ "$AUTH_MODE" == "none" ]]; then
       warn "DASHBOARD_ADMINS is set, but AUTH_MODE=none has no logged-in users – nobody can stop/start environments."
@@ -133,8 +139,8 @@ cmd_install() {
   info "Pulling images"
   compose pull --quiet --ignore-buildable
 
-  info "Building dashboard and Docker gateway"
-  compose build --pull dashboard gateway
+  info "Building dashboard, events service and Docker gateway"
+  compose build --pull dashboard events gateway
 
   info "Starting services"
   compose up -d --remove-orphans

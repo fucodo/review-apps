@@ -14,6 +14,11 @@ framework:
                 base_uri: '%env(GATEWAY_URL)%'
                 timeout: 3
                 max_duration: 8
+            # Mercure hub of the dashboard (Caddyfile), the events service publishes to it
+            mercure.client:
+                base_uri: '%env(MERCURE_URL)%'
+                timeout: 3
+                max_duration: 5
 
 when@test:
     framework:

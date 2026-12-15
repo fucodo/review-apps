@@ -1,9 +1,12 @@
 /**
- * <review-environments src="/api/environments" logs="/logs" refresh="30" project="group/app">
+ * <review-environments src="/api/environments" logs="/logs" hub="/.well-known/mercure" refresh="30" project="group/app">
  *
  * Dependency-free web component listing all deployed review environments.
- * Polls the API (ETag revalidation, so unchanged data costs a 304), pauses while
- * the tab is hidden and keeps the last data visible if a request fails.
+ * Live: subscribes to the Mercure hub (topic "environments", `?match=`) and reloads as soon as a review
+ * container is created, started, stopped, … – then polling only runs every few minutes as a
+ * safety net. Without the hub it polls the API every `refresh` seconds (ETag revalidation, so
+ * unchanged data costs a 304). Pauses while the tab is hidden and keeps the last data visible
+ * if a request fails.
  * Every card links to its container logs and – if the API says the viewer may – offers
  * stopping / starting the whole card (all variants).
  * Colors come from the page via CSS custom properties (--fg, --muted, --line, …).
@@ -165,12 +168,16 @@ function time(iso) {
 }
 
 class ReviewEnvironments extends HTMLElement {
-  static observedAttributes = ['src', 'logs', 'refresh', 'project'];
+  static observedAttributes = ['src', 'logs', 'hub', 'refresh', 'project'];
 
   #data = null;
   #error = null;
   #timer = null;
   #abort = null;
+  #events = null;
+  #live = false;
+  #after = 0;
+  #eventTimer = null;
   #onVisibility = () => (document.hidden ? this.#stop() : this.#load());
 
   constructor() {
@@ -180,6 +187,11 @@ class ReviewEnvironments extends HTMLElement {
 
   get src() {
     return this.getAttribute('src') ?? '/api/environments';
+  }
+
+  /** URL of the Mercure hub for live updates, empty disables them. */
+  get hub() {
+    return this.getAttribute('hub') ?? '';
   }
 
   /** URL of the logs page, cards link to it with ?project=…&mr=… or &branch=… */
@@ -208,16 +220,63 @@ class ReviewEnvironments extends HTMLElement {
   connectedCallback() {
     document.addEventListener('visibilitychange', this.#onVisibility);
     this.#render();
+    this.#subscribe();
     this.#load();
   }
 
   disconnectedCallback() {
     document.removeEventListener('visibilitychange', this.#onVisibility);
+    this.#unsubscribe();
     this.#stop();
   }
 
-  attributeChangedCallback(_name, oldValue, newValue) {
-    if (this.isConnected && oldValue !== newValue) this.#load();
+  attributeChangedCallback(name, oldValue, newValue) {
+    if (!this.isConnected || oldValue === newValue) return;
+    if (name === 'hub') this.#subscribe();
+    this.#load();
+  }
+
+  /** Live updates from the Mercure hub. EventSource reconnects by itself after errors. */
+  #subscribe() {
+    this.#unsubscribe();
+    if (!this.hub || !('EventSource' in window)) return;
+    const url = new URL(this.hub, location.href);
+    url.searchParams.append('match', 'environments');
+    const events = (this.#events = new EventSource(url, { withCredentials: true }));
+
+    events.addEventListener('open', () => {
+      this.#live = true;
+      this.#render();
+      this.#load(); // events may have been missed while disconnected
+    });
+    events.addEventListener('error', () => {
+      if (!this.#live) return;
+      this.#live = false;
+      this.#render();
+      this.#load(); // back to regular polling until reconnected
+    });
+    events.addEventListener('message', (e) => {
+      let update;
+      try {
+        update = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (this.project && update.card && update.card.project !== this.project) return;
+      // The data must not be older than the event, see ReviewEnvironmentProvider::fetch()
+      this.#after = Math.max(this.#after, (update.time ?? 0) / 1e9);
+      if (document.hidden) return; // reloaded when the tab becomes visible
+      // A deployment fires a burst of events: reload once it has calmed down
+      clearTimeout(this.#eventTimer);
+      this.#eventTimer = setTimeout(() => this.#load(), 600);
+    });
+  }
+
+  #unsubscribe() {
+    this.#events?.close();
+    this.#events = null;
+    this.#live = false;
+    clearTimeout(this.#eventTimer);
   }
 
   /** Reloads immediately. */
@@ -237,9 +296,13 @@ class ReviewEnvironments extends HTMLElement {
     const abort = (this.#abort = new AbortController());
     const timeout = setTimeout(() => abort.abort(), 10_000);
 
+    const url = new URL(this.url);
+    const after = this.#after;
+    if (after) url.searchParams.set('after', after.toFixed(3));
+
     try {
       // "no-cache" revalidates with If-None-Match, unchanged data comes back as 304 from the browser cache
-      const res = await fetch(this.url, {
+      const res = await fetch(url, {
         headers: { Accept: 'application/json' },
         cache: 'no-cache',
         credentials: 'same-origin',
@@ -248,6 +311,7 @@ class ReviewEnvironments extends HTMLElement {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       this.#data = await res.json();
       this.#error = this.#data.ok ? null : this.#data.error || 'Docker API unreachable';
+      if (this.#after === after) this.#after = 0;
     } catch (e) {
       if (abort.signal.aborted && this.#abort !== abort) return; // superseded by a newer load
       this.#error = `Dashboard API unreachable (${e.message})`;
@@ -259,8 +323,10 @@ class ReviewEnvironments extends HTMLElement {
     this.#render();
     this.dispatchEvent(new CustomEvent('review-environments:loaded', { detail: { data: this.#data, error: this.#error } }));
 
-    if (this.refresh && !document.hidden && this.isConnected) {
-      this.#timer = setTimeout(() => this.#load(), this.refresh * 1000);
+    // While live updates arrive, polling is only a safety net
+    const seconds = this.#live && this.refresh ? Math.max(this.refresh, 300) : this.refresh;
+    if (seconds && !document.hidden && this.isConnected) {
+      this.#timer = setTimeout(() => this.#load(), seconds * 1000);
     }
   }
 
@@ -276,7 +342,9 @@ class ReviewEnvironments extends HTMLElement {
 
     const meta = h('p', { class: 'meta' },
       branches.length ? `${plural(branches.length, 'branch deployment', 'branch deployments')} · ` : '',
-      `${plural(envs.length, 'merge request environment', 'merge request environments')} · updated ${time(this.#data?.fetched_at)} · `,
+      `${plural(envs.length, 'merge request environment', 'merge request environments')} · `,
+      this.#live ? h('span', { title: `Live updates · last update ${time(this.#data?.fetched_at)}` }, 'live') : `updated ${time(this.#data?.fetched_at)}`,
+      ' · ',
       h('a', { href: this.url }, 'JSON'),
     );
     if (this.#error && (branches.length || envs.length)) meta.append(' · ', h('span', { class: 'error' }, this.#error));

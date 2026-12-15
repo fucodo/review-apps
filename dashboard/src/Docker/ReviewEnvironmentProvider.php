@@ -16,7 +16,8 @@ use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
  *  - protected branch deployments (review.type=branch, per project and branch).
  *
  * Results are cached for a few seconds, so any number of open dashboards cause at most one
- * round of Docker API calls per TTL. If the API is unreachable, the last successful result is
+ * round of Docker API calls per TTL. After a live update (Docker event) pages ask for data not
+ * older than the event, which refreshes the cache once for all of them. If the API is unreachable, the last successful result is
  * served with ok=false, so clients keep showing data instead of an empty list.
  */
 final class ReviewEnvironmentProvider
@@ -24,6 +25,7 @@ final class ReviewEnvironmentProvider
     private const string CACHE_KEY = 'environments';
     private const string LAST_GOOD_KEY = 'environments.last_good';
     private const int TTL = 5;
+    private const float MIN_REFRESH_INTERVAL = 0.5;
 
     public function __construct(
         private readonly Gateway $gateway,
@@ -35,8 +37,17 @@ final class ReviewEnvironmentProvider
     /**
      * @return array{ok: bool, error: ?string, fetched_at: ?string, branches: list<array<string, mixed>>, environments: list<array<string, mixed>>}
      */
-    public function fetch(): array
+    public function fetch(?float $notBefore = null): array
     {
+        // Refresh if the cached data is older than the event. At most every half second, so
+        // clients can't force a Docker round trip on every request.
+        if (null !== $notBefore && $notBefore <= microtime(true) + 1) {
+            $fetchedAt = $this->fetchedAt();
+            if ($notBefore > $fetchedAt && microtime(true) - $fetchedAt >= self::MIN_REFRESH_INTERVAL) {
+                $this->invalidate();
+            }
+        }
+
         return $this->cache->get(self::CACHE_KEY, function (ItemInterface $item): array {
             $item->expiresAfter(self::TTL);
 
@@ -44,7 +55,7 @@ final class ReviewEnvironmentProvider
                 $result = [
                     'ok' => true,
                     'error' => null,
-                    'fetched_at' => (new \DateTimeImmutable())->format(\DATE_ATOM),
+                    'fetched_at' => \DateTimeImmutable::createFromFormat('U.u', \sprintf('%.6F', microtime(true)))->format('Y-m-d\TH:i:s.vP'),
                     ...$this->group($this->gateway->containers()),
                 ];
             } catch (ExceptionInterface|\JsonException $e) {
@@ -65,6 +76,20 @@ final class ReviewEnvironmentProvider
 
             return $result;
         });
+    }
+
+    /** Unix time (with microseconds) of the cached listing, 0 if there is none. */
+    private function fetchedAt(): float
+    {
+        $cached = $this->cache->get(self::CACHE_KEY, static fn (ItemInterface $item): ?array => null, 0);
+        if (null === $cached) {
+            $this->invalidate(); // don't keep the placeholder
+
+            return 0.0;
+        }
+        $at = \DateTimeImmutable::createFromFormat('Y-m-d\TH:i:s.vP', (string) $cached['fetched_at']);
+
+        return false === $at ? 0.0 : (float) $at->format('U.u');
     }
 
     /** Drops the cached listing, e.g. after an environment was stopped or started. */

@@ -27,7 +27,9 @@ final class ApiController
     #[Route('/api/environments', name: 'api_environments', methods: ['GET', 'HEAD'])]
     public function environments(Request $request): Response
     {
-        $data = $this->provider->fetch();
+        // ?after=<unix time> after a live update: data must not be older than the event
+        $after = $request->query->get('after');
+        $data = $this->provider->fetch(is_numeric($after) ? (float) $after : null);
 
         // Optional filter on the GitLab project path, e.g. ?project=group/app
         $project = $request->query->getString('project');

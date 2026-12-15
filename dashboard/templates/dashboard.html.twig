@@ -7,5 +7,5 @@
 {% block heading %}Review environments{% if project %} · {{ project }}{% endif %}{% endblock %}
 
 {% block body %}
-  <review-environments src="{{ path('api_environments') }}" logs="{{ path('logs') }}" refresh="30" project="{{ project }}"></review-environments>
+  <review-environments src="{{ path('api_environments') }}" logs="{{ path('logs') }}" hub="/.well-known/mercure" refresh="30" project="{{ project }}"></review-environments>
 {% endblock %}
