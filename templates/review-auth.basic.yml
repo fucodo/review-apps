@@ -5,11 +5,18 @@ http:
       headers:
         customResponseHeaders:
           X-Robots-Tag: "noindex, nofollow"
+        # Never trust user headers sent by clients, only those set by the auth step below
+        customRequestHeaders:
+          X-Auth-Request-User: ""
+          X-Auth-Request-Email: ""
+          X-Auth-Request-Preferred-Username: ""
     review-basic:
       basicAuth:
         realm: "Review"
         usersFile: /etc/traefik/auth/users.htpasswd
         removeHeader: true
+        # Tells the dashboard who is logged in (DASHBOARD_ADMINS)
+        headerField: X-Auth-Request-User
     review-auth:
       chain:
         middlewares:

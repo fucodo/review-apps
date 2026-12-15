@@ -1,9 +1,11 @@
 /**
- * <review-environments src="/api/environments" refresh="30" project="group/app">
+ * <review-environments src="/api/environments" logs="/logs" refresh="30" project="group/app">
  *
  * Dependency-free web component listing all deployed review environments.
  * Polls the API (ETag revalidation, so unchanged data costs a 304), pauses while
  * the tab is hidden and keeps the last data visible if a request fails.
+ * Every card links to its container logs and – if the API says the viewer may – offers
+ * stopping / starting the whole card (all variants).
  * Colors come from the page via CSS custom properties (--fg, --muted, --line, …).
  */
 
@@ -27,7 +29,14 @@ const STYLE = `
   .head .cell { padding-block:0 2px; font-size:.8rem; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
   .card .cell:not(.main) { overflow:hidden; text-overflow:ellipsis; max-width:220px; }
   .main { white-space:normal; }
-  .title { font-weight:500; overflow-wrap:anywhere; }
+  .title-row { display:flex; align-items:flex-start; gap:12px; }
+  .title { flex:1; font-weight:500; overflow-wrap:anywhere; }
+  .actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; font-size:.82rem; }
+  .action { display:inline-flex; align-items:center; gap:5px; padding:2px 9px; border:1px solid var(--line); border-radius:6px;
+            background:var(--card); color:var(--fg); font:inherit; cursor:pointer; white-space:nowrap; }
+  .action:hover { border-color:var(--muted); text-decoration:none; }
+  .action.danger { color:var(--bad); }
+  .action:disabled { opacity:.6; cursor:progress; }
   .count { font-weight:400; color:var(--muted); font-size:.85rem; white-space:nowrap; }
   .label { display:none; }
   .id { display:flex; flex-direction:column; gap:4px; }
@@ -103,6 +112,8 @@ function icon(name) {
   const paths = {
     play: 'M4 2.5v11l9-5.5z',
     external: 'M6 3H3v10h10v-3M9 2h5v5M14 2 7 9',
+    logs: 'M3 3.5h10M3 6.5h10M3 9.5h7M3 12.5h5',
+    stop: 'M4 4h8v8H4z',
   };
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 16 16');
@@ -111,7 +122,7 @@ function icon(name) {
   svg.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   path.setAttribute('d', paths[name]);
-  if (name === 'play') {
+  if (name === 'play' || name === 'stop') {
     path.setAttribute('fill', 'currentColor');
   } else {
     path.setAttribute('fill', 'none');
@@ -154,7 +165,7 @@ function time(iso) {
 }
 
 class ReviewEnvironments extends HTMLElement {
-  static observedAttributes = ['src', 'refresh', 'project'];
+  static observedAttributes = ['src', 'logs', 'refresh', 'project'];
 
   #data = null;
   #error = null;
@@ -169,6 +180,11 @@ class ReviewEnvironments extends HTMLElement {
 
   get src() {
     return this.getAttribute('src') ?? '/api/environments';
+  }
+
+  /** URL of the logs page, cards link to it with ?project=…&mr=… or &branch=… */
+  get logs() {
+    return this.getAttribute('logs') ?? '/logs';
   }
 
   /** Optional GitLab project path (CI_PROJECT_PATH), limits the list to this project. */
@@ -288,14 +304,14 @@ class ReviewEnvironments extends HTMLElement {
     // Branch deployments are long-lived, so they come first, but only if there are any
     if (branches.length) {
       rows.push(h('h2', {}, 'Protected branches'), head('Branch'),
-        ...branches.map((env) => this.#card(env, 'Branch', this.#branch(env.branch, env.app?.branch_url))));
+        ...branches.map((env) => this.#card(env, { project: env.project, branch: env.branch }, 'Branch', this.#branch(env.branch, env.app?.branch_url))));
       rows.push(h('h2', {}, 'Merge requests'));
     }
     if (envs.length) {
       rows.push(head('MR'), ...envs.map((env) => {
         const mrUrl = safeUrl(env.app?.mr_url);
         // The source branch is shown below the MR number
-        return this.#card(env, 'MR', h('span', { class: 'id' },
+        return this.#card(env, { project: env.project, mr: env.mr }, 'MR', h('span', { class: 'id' },
           mrUrl ? h('a', { href: mrUrl }, `!${env.mr}`) : `!${env.mr}`,
           env.app?.branch ? h('span', { class: 'ref' }, this.#branch(env.app.branch, env.app.branch_url)) : null,
         ));
@@ -308,7 +324,7 @@ class ReviewEnvironments extends HTMLElement {
       h('div', { class: 'list', role: 'list', style: `--columns:${columns.map(([, track]) => track).join(' ')}` }, ...rows));
   }
 
-  #card({ project, app, variants = [] }, idLabel, id) {
+  #card({ project, app, variants = [] }, key, idLabel, id) {
     const a = app ?? {};
     // Empty details keep their grid cell on desktop, but are hidden on mobile
     const detail = (label, value, attrs = {}) =>
@@ -318,9 +334,12 @@ class ReviewEnvironments extends HTMLElement {
       this.project ? null : h('div', { class: 'cell', title: project }, project || '–'),
       h('div', { class: 'cell' }, h('span', { class: 'label' }, idLabel), id),
       h('div', { class: 'cell main' },
-        h('div', { class: 'title' },
-          app ? a.title : h('i', {}, 'App container missing'),
-          variants.length > 1 ? h('span', { class: 'count' }, ` · ${plural(variants.length, 'variant', 'variants')}`) : null,
+        h('div', { class: 'title-row' },
+          h('div', { class: 'title' },
+            app ? a.title : h('i', {}, 'App container missing'),
+            variants.length > 1 ? h('span', { class: 'count' }, ` · ${plural(variants.length, 'variant', 'variants')}`) : null,
+          ),
+          this.#actions(key, variants),
         ),
         this.#variants(variants, a),
       ),
@@ -364,6 +383,54 @@ class ReviewEnvironments extends HTMLElement {
         ),
       );
     }));
+  }
+
+  /**
+   * Logs link, and for permitted viewers stop / start for the whole card (all variants).
+   * "Stop" while anything runs, "Start" while anything is stopped – both if mixed.
+   */
+  #actions(key, variants) {
+    const logsUrl = new URL(this.logs, location.href);
+    for (const [k, v] of Object.entries(key)) logsUrl.searchParams.set(k, v);
+    const actions = [h('a', { class: 'action', href: logsUrl.href, target: '_blank', title: 'Container logs' }, icon('logs'), 'Logs')];
+
+    if (this.#data?.viewer?.can_control) {
+      const states = variants.flatMap((v) => [v.app, ...v.services]).filter(Boolean).map((c) => c.state);
+      const label = key.mr ? `!${key.mr}` : key.branch;
+      if (states.some((s) => s === 'running' || s === 'restarting' || s === 'paused')) {
+        actions.push(this.#controlButton('stop', key, `Stop all containers of ${key.project} ${label}?`, icon('stop'), 'Stop'));
+      }
+      if (states.some((s) => s === 'exited' || s === 'created' || s === 'dead')) {
+        actions.push(this.#controlButton('start', key, null, icon('play'), 'Start'));
+      }
+    }
+    return h('div', { class: 'actions' }, ...actions);
+  }
+
+  #controlButton(action, key, question, ...content) {
+    const button = h('button', { type: 'button', class: action === 'stop' ? 'action danger' : 'action' }, ...content);
+    button.addEventListener('click', async () => {
+      if (question && !confirm(question)) return;
+      button.disabled = true;
+      try {
+        const url = new URL(`${this.src.replace(/\/$/, '')}/${action}`, location.href);
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify(key),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const failed = (data.containers ?? []).filter((c) => c.result.startsWith('error')).map((c) => `${c.container}: ${c.result}`);
+          alert(`${action === 'stop' ? 'Stopping' : 'Starting'} failed: ${data.error ?? `HTTP ${res.status}`}${failed.length ? `\n${failed.join('\n')}` : ''}`);
+        }
+      } catch (e) {
+        alert(`${action === 'stop' ? 'Stopping' : 'Starting'} failed: ${e.message}`);
+      }
+      this.reload();
+    });
+    return button;
   }
 
   /** Sub-service: a secondary link if it has a URL, otherwise only its status. */

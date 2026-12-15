@@ -7,14 +7,13 @@ framework:
 
     http_client:
         scoped_clients:
-            # Read-only Docker API via docker-socket-proxy (CONTAINERS=1)
-            docker.client:
-                base_uri: '%env(DOCKER_API)%'
-                timeout: 2
-                max_duration: 5
-                retry_failed:
-                    max_retries: 2
-                    delay: 200
+            # Docker gateway (gateway/index.php), the only service with Docker socket access.
+            # Requests carry short-lived tokens, see App\Security\TokenSigner. No retries:
+            # the listing falls back to the last result, stop/start are triggered by a user.
+            gateway.client:
+                base_uri: '%env(GATEWAY_URL)%'
+                timeout: 3
+                max_duration: 8
 
 when@test:
     framework:

@@ -7,6 +7,11 @@
 #   ./install.sh remove-user NAME
 #   ./install.sh users           list basic-auth users
 #   ./install.sh status          show infra containers and deployed MR / branch environments
+#   ./install.sh env list                        list environments (one line per card)
+#   ./install.sh env stop|start PROJECT REF      stop / start all containers of an environment
+#   ./install.sh env remove PROJECT REF [-y] [--keep-volumes]
+#                                                remove containers, networks and volumes (docker compose down)
+#                                REF is mr:<iid> or branch:<name>, e.g. ./install.sh env stop group/app mr:42
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
@@ -52,6 +57,8 @@ reload_auth() {
 
 compose() {
   local profiles=()
+  # The Docker gateway joins the group owning the socket (the GID differs per host)
+  export DOCKER_GID=${DOCKER_GID:-$(stat -c %g /var/run/docker.sock 2>/dev/null || echo 0)}
   [[ "${AUTH_MODE:-}" == "oidc" ]] && profiles=(--profile oidc)
   # oidc: users from the users file may log in with basic auth in addition to GitLab (automation).
   # oauth2-proxy refuses to start with an empty users file, so only pass it if it has entries.
@@ -99,6 +106,20 @@ cmd_install() {
     fi
   fi
 
+  if [[ -z "${GATEWAY_SECRET:-}" ]]; then
+    GATEWAY_SECRET=$(head -c 48 /dev/urandom | base64 | tr -- '+/' '-_' | tr -d '\n=')
+    set_env_value GATEWAY_SECRET "$GATEWAY_SECRET"
+    export GATEWAY_SECRET
+    info "Generated GATEWAY_SECRET and stored it in .env"
+  fi
+  if [[ -n "${DASHBOARD_ADMINS:-}" ]]; then
+    if [[ "$AUTH_MODE" == "none" ]]; then
+      warn "DASHBOARD_ADMINS is set, but AUTH_MODE=none has no logged-in users – nobody can stop/start environments."
+    else
+      info "Stop/start in the dashboard is limited to: $DASHBOARD_ADMINS"
+    fi
+  fi
+
   if [[ "$AUTH_MODE" == "basic" && ! -s "$USERS_FILE" ]]; then
     warn "No basic-auth users yet – add one with: ./install.sh add-user <name>"
   fi
@@ -112,8 +133,8 @@ cmd_install() {
   info "Pulling images"
   compose pull --quiet --ignore-buildable
 
-  info "Building dashboard"
-  compose build --pull dashboard
+  info "Building dashboard and Docker gateway"
+  compose build --pull dashboard gateway
 
   info "Starting services"
   compose up -d --remove-orphans
@@ -194,12 +215,105 @@ cmd_status() {
     --format 'table {{.Label "review.type"}}\t{{.Label "review.project"}}\t{{.Label "review.mr"}}\t{{.Label "review.branch"}}\t{{.Label "review.variant"}}\t{{.Status}}\t{{.Label "review.url"}}'
 }
 
+# --- Environments (cards) ------------------------------------------------------------------
+# A card is all containers of one MR (review.mr) or protected branch (review.type=branch +
+# review.branch) of one project, across all variants – the same grouping as the dashboard.
+
+parse_ref() {   # parse_ref REF – sets REF_TYPE and REF_VALUE
+  case "${1:-}" in
+    mr:[1-9]*)  REF_TYPE=mr;     REF_VALUE=${1#mr:}; [[ "$REF_VALUE" =~ ^[0-9]+$ ]] || die "Invalid MR IID in '$1'." ;;
+    branch:?*)  REF_TYPE=branch; REF_VALUE=${1#branch:} ;;
+    *) die "REF must be mr:<iid> or branch:<name>, got '${1:-}'." ;;
+  esac
+}
+
+card_containers() {   # card_containers PROJECT – prints "id<TAB>role<TAB>compose project<TAB>name" per container
+  local project=$1 filter
+  if [[ "$REF_TYPE" == mr ]]; then filter=(--filter "label=review.mr=$REF_VALUE"); else filter=(--filter "label=review.type=branch" --filter "label=review.branch=$REF_VALUE"); fi
+  docker ps -a "${filter[@]}" \
+    --format '{{.ID}}\t{{.Label "review.type"}}\t{{.Label "review.project"}}\t{{.Label "review.role"}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}' |
+    awk -F'\t' -v type="$REF_TYPE" -v project="$project" '
+      { t = ($2 == "branch") ? "branch" : "mr" }
+      t == type && $3 == project { print $1 "\t" ($4 == "" ? "app" : $4) "\t" $5 "\t" $6 }'
+}
+
+cmd_env() {
+  local action=${1:-list}; shift || true
+  require_docker
+
+  if [[ "$action" == list ]]; then
+    # Docker ANDs label filters: one query for MR containers, one for branch containers (deduplicated by ID)
+    local fmt='{{.ID}}\t{{.Label "review.type"}}\t{{.Label "review.project"}}\t{{.Label "review.mr"}}\t{{.Label "review.branch"}}\t{{.State}}'
+    { docker ps -a --filter label=review.mr --format "$fmt"
+      docker ps -a --filter label=review.type=branch --format "$fmt"
+    } | awk -F'\t' '
+      seen[$1]++ { next }
+      { if ($2 == "branch") ref = "branch:" $5; else if ($4 + 0 > 0) ref = "mr:" $4; else next
+        key = ($3 == "" ? "-" : $3) "\t" ref; total[key]++; if ($6 == "running") running[key]++ }
+      END { for (k in total) printf "%s\t%d/%d running\n", k, running[k] + 0, total[k] }' |
+      sort | { printf 'PROJECT\tREF\tCONTAINERS\n'; cat; } | column -t -s $'\t'
+    return
+  fi
+
+  local project=${1:-} ref=${2:-}; shift 2 || die "Usage: ./install.sh env $action PROJECT mr:<iid>|branch:<name>"
+  parse_ref "$ref"
+  local rows; rows=$(card_containers "$project")
+  [[ -n "$rows" ]] || die "No containers found for $project $ref."
+
+  case "$action" in
+    stop)
+      info "Stopping $project $ref"
+      cut -f1 <<<"$rows" | xargs docker stop >/dev/null
+      cut -f4 <<<"$rows" | sed 's/^/    stopped /'
+      ;;
+    start)
+      info "Starting $project $ref"
+      # Sub-services (database, …) before the apps that depend on them
+      local services apps
+      services=$(awk -F'\t' '$2 != "app" {print $1}' <<<"$rows")
+      apps=$(awk -F'\t' '$2 == "app" {print $1}' <<<"$rows")
+      [[ -z "$services" ]] || xargs docker start <<<"$services" >/dev/null
+      [[ -z "$apps" ]] || xargs docker start <<<"$apps" >/dev/null
+      cut -f4 <<<"$rows" | sed 's/^/    started /'
+      ;;
+    remove)
+      local yes=false volumes=(--volumes) opt
+      for opt in "$@"; do
+        case "$opt" in
+          -y|--yes) yes=true ;;
+          --keep-volumes) volumes=() ;;
+          *) die "Unknown option '$opt'." ;;
+        esac
+      done
+      local stacks loose
+      stacks=$(awk -F'\t' '$3 != "" {print $3}' <<<"$rows" | sort -u)
+      loose=$(awk -F'\t' '$3 == "" {print $1}' <<<"$rows")
+      echo "Removing $project $ref:"
+      cut -f4 <<<"$rows" | sed 's/^/    /'
+      [[ ${#volumes[@]} -gt 0 ]] && echo "  including the volumes of the compose projects: $(tr '\n' ' ' <<<"$stacks")"
+      if [[ "$yes" != true ]]; then
+        read -rp "Continue? [y/N] " answer
+        [[ "$answer" =~ ^[yYjJ] ]] || die "Aborted."
+      fi
+      local stack
+      for stack in $stacks; do
+        info "docker compose -p $stack down"
+        docker compose -p "$stack" down --remove-orphans "${volumes[@]}"
+      done
+      [[ -z "$loose" ]] || xargs docker rm -f <<<"$loose" >/dev/null
+      info "Removed $project $ref."
+      ;;
+    *) die "Unknown env command '$action' – see ./install.sh help" ;;
+  esac
+}
+
 case "${1:-install}" in
   install)      cmd_install ;;
   add-user)     shift; cmd_add_user "${1:-}" ;;
   remove-user)  shift; cmd_remove_user "${1:-}" ;;
   users)        cmd_users ;;
   status)       cmd_status ;;
-  -h|--help|help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+  env)          shift; cmd_env "$@" ;;
+  -h|--help|help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "Unknown command '$1' – see ./install.sh help" ;;
 esac

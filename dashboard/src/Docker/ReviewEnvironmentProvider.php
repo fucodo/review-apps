@@ -9,11 +9,9 @@ use Symfony\Component\DependencyInjection\Attribute\Target;
 use Symfony\Contracts\Cache\CacheInterface;
 use Symfony\Contracts\Cache\ItemInterface;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
-use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
- * Reads review containers from the read-only Docker API (docker-socket-proxy, CONTAINERS=1)
- * and groups them into
+ * Reads review containers via the Docker gateway and groups them into
  *  - merge request environments (per project and MR IID) and
  *  - protected branch deployments (review.type=branch, per project and branch).
  *
@@ -28,7 +26,7 @@ final class ReviewEnvironmentProvider
     private const int TTL = 5;
 
     public function __construct(
-        #[Target('docker.client')] private readonly HttpClientInterface $docker,
+        private readonly Gateway $gateway,
         #[Target('review.cache')] private readonly CacheInterface $cache,
         private readonly LoggerInterface $logger,
     ) {
@@ -47,10 +45,10 @@ final class ReviewEnvironmentProvider
                     'ok' => true,
                     'error' => null,
                     'fetched_at' => (new \DateTimeImmutable())->format(\DATE_ATOM),
-                    ...$this->group($this->listContainers()),
+                    ...$this->group($this->gateway->containers()),
                 ];
             } catch (ExceptionInterface|\JsonException $e) {
-                $this->logger->error('Docker API request failed: {message}', ['message' => $e->getMessage(), 'exception' => $e]);
+                $this->logger->error('Docker gateway request failed: {message}', ['message' => $e->getMessage(), 'exception' => $e]);
                 $last = $this->cache->get(self::LAST_GOOD_KEY, static fn (): ?array => null);
 
                 return [
@@ -69,36 +67,10 @@ final class ReviewEnvironmentProvider
         });
     }
 
-    /**
-     * @return list<array<string, mixed>>
-     */
-    private function listContainers(): array
+    /** Drops the cached listing, e.g. after an environment was stopped or started. */
+    public function invalidate(): void
     {
-        // Filter on the Docker side, so only review containers are transferred. Docker ANDs
-        // multiple label filters, so MR and branch containers need one request each; both
-        // run concurrently. Containers carrying both labels are deduplicated by ID.
-        $responses = array_map(
-            fn (string $label) => $this->docker->request('GET', '/containers/json', [
-                'query' => [
-                    'all' => '1',
-                    'filters' => json_encode(['label' => [$label]], \JSON_THROW_ON_ERROR),
-                ],
-            ]),
-            ['review.mr', 'review.type=branch'],
-        );
-
-        $containers = [];
-        foreach ($responses as $response) {
-            foreach (json_decode($response->getContent(), true, 512, \JSON_THROW_ON_ERROR) as $c) {
-                if (isset($c['Id'])) {
-                    $containers[$c['Id']] = $c;
-                } else {
-                    $containers[] = $c;
-                }
-            }
-        }
-
-        return array_values($containers);
+        $this->cache->delete(self::CACHE_KEY);
     }
 
     /**
@@ -136,7 +108,8 @@ final class ReviewEnvironmentProvider
                 $group = &$mrs[$project."\0".$mr];
                 $group ??= ['project' => $project, 'mr' => $mr, 'app' => null, 'variants' => []];
             }
-            $group['variants'][$variant] ??= ['name' => $variant, 'app' => null, 'services' => []];
+            $group['variants'][$variant] ??= ['name' => $variant, 'stack' => $l['com.docker.compose.project'] ?? '', 'app' => null, 'services' => []];
+            $container = ltrim($c['Names'][0] ?? '', '/');
 
             if ('app' === ($l['review.role'] ?? 'app')) {
                 $group['variants'][$variant]['app'] = [
@@ -150,6 +123,7 @@ final class ReviewEnvironmentProvider
                     'deployed_at' => $l['review.deployed_at'] ?? '',
                     'state' => $c['State'] ?? 'unknown',
                     'status' => $c['Status'] ?? '',
+                    'container' => $container,
                 ];
             } else {
                 $group['variants'][$variant]['services'][] = [
@@ -158,6 +132,7 @@ final class ReviewEnvironmentProvider
                     'order' => (int) ($l['review.service.order'] ?? 100),
                     'state' => $c['State'] ?? 'unknown',
                     'status' => $c['Status'] ?? '',
+                    'container' => $container,
                 ];
             }
             unset($group);

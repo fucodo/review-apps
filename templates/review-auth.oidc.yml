@@ -5,6 +5,11 @@ http:
       headers:
         customResponseHeaders:
           X-Robots-Tag: "noindex, nofollow"
+        # Never trust user headers sent by clients, only those set by the auth step below
+        customRequestHeaders:
+          X-Auth-Request-User: ""
+          X-Auth-Request-Email: ""
+          X-Auth-Request-Preferred-Username: ""
     review-oidc:
       forwardAuth:
         address: http://oauth2-proxy:4180/
@@ -12,6 +17,7 @@ http:
         authResponseHeaders:
           - X-Auth-Request-User
           - X-Auth-Request-Email
+          - X-Auth-Request-Preferred-Username
     review-auth:
       chain:
         middlewares:

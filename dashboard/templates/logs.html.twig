@@ -1,0 +1,26 @@
+{% extends 'base.html.twig' %}
+
+{% set label = card.type == 'mr' ? '!' ~ card.ref : card.ref %}
+
+{% block title %}Logs · {{ card.project }} {{ label }}{% endblock %}
+
+{% block head %}<script type="module" src="/review-logs.js"></script>{% endblock %}
+
+{% block style %}
+  html, body { height:100%; }
+  main { max-width:none; height:100%; box-sizing:border-box; display:flex; flex-direction:column; gap:12px; }
+  nav a { color:var(--link); text-decoration:none; }
+  nav a:hover { text-decoration:underline; }
+  review-logs { flex:1; min-height:0; }
+{% endblock %}
+
+{% block heading %}Logs · {{ card.project }} {{ label }}{% endblock %}
+
+{% block body %}
+  <nav><a href="{{ path('dashboard') }}">← Review environments</a></nav>
+  <review-logs
+    token="{{ token }}"
+    containers="{{ path('api_logs_containers') }}"
+    logs="{{ path('api_logs') }}"
+    renew="{{ path('api_logs_token') }}"></review-logs>
+{% endblock %}

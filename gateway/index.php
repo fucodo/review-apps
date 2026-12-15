@@ -1,0 +1,472 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Docker gateway – the only component with access to the Docker socket.
+ *
+ * Every request needs a short-lived HS256 token (JWT) issued by the dashboard, scoped to one
+ * action and, except for the listing, to one card (project + MR or project + branch):
+ *
+ *   GET  /containers            scope "list"   all review containers (slimmed down)
+ *   GET  /logs?container=NAME   scope "logs"   logs of one container of the card (like `docker logs -t`)
+ *   POST /stop                  scope "stop"   stops all containers of the card
+ *   POST /start                 scope "start"  starts all containers of the card (services first)
+ *   GET  /health                no token
+ *
+ * Independently of the token, the gateway only ever touches containers carrying the review labels
+ * of the card, so neither the dashboard nor a token can reach Traefik or any other container.
+ */
+
+const SOCKET = '/var/run/docker.sock';
+const ISSUER = 'review-dashboard';
+const AUDIENCE = 'review-gateway';
+const MAX_TOKEN_LIFETIME = 3600;
+const CLOCK_LEEWAY = 5;
+const DEFAULT_TAIL = 500;
+const MAX_TAIL = 5000;
+const MAX_LOG_BYTES = 8 << 20;
+const STOP_TIMEOUT = 10;
+
+final class HttpError extends RuntimeException
+{
+}
+
+function respond(int $status, array $data): never
+{
+    http_response_code($status);
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    echo json_encode($data, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+function audit(string $message): void
+{
+    file_put_contents('php://stderr', sprintf("[%s] %s\n", gmdate('Y-m-d\TH:i:s\Z'), $message));
+}
+
+// --- Tokens --------------------------------------------------------------------------------
+
+function b64url_decode(string $data): string
+{
+    $decoded = base64_decode(strtr($data, '-_', '+/').str_repeat('=', (4 - \strlen($data) % 4) % 4), true);
+    if (false === $decoded) {
+        throw new HttpError('Invalid token', 401);
+    }
+
+    return $decoded;
+}
+
+/**
+ * @return array<string, mixed> the verified claims
+ */
+function verify_token(string $jwt, string $scope): array
+{
+    $secret = (string) getenv('GATEWAY_SECRET');
+    if (\strlen($secret) < 32) {
+        throw new HttpError('Gateway not configured (GATEWAY_SECRET missing or too short)', 500);
+    }
+
+    $parts = explode('.', $jwt);
+    if (3 !== \count($parts)) {
+        throw new HttpError('Invalid token', 401);
+    }
+    [$head, $payload, $signature] = $parts;
+
+    if (!hash_equals(hash_hmac('sha256', $head.'.'.$payload, $secret, true), b64url_decode($signature))) {
+        throw new HttpError('Invalid token', 401);
+    }
+    $header = json_decode(b64url_decode($head), true);
+    $claims = json_decode(b64url_decode($payload), true);
+    if (!\is_array($header) || 'HS256' !== ($header['alg'] ?? null) || !\is_array($claims)) {
+        throw new HttpError('Invalid token', 401);
+    }
+
+    $now = time();
+    $iat = $claims['iat'] ?? null;
+    $exp = $claims['exp'] ?? null;
+    if (ISSUER !== ($claims['iss'] ?? null) || AUDIENCE !== ($claims['aud'] ?? null)
+        || !\is_int($iat) || !\is_int($exp) || $iat > $now + CLOCK_LEEWAY || $exp - $iat > MAX_TOKEN_LIFETIME) {
+        throw new HttpError('Invalid token', 401);
+    }
+    if ($exp < $now - CLOCK_LEEWAY) {
+        throw new HttpError('Token expired', 401);
+    }
+    if (($claims['scope'] ?? null) !== $scope) {
+        throw new HttpError('Token not valid for this action', 403);
+    }
+
+    return $claims;
+}
+
+/**
+ * @return array{type: string, project: string, ref: string}
+ */
+function card_from_claims(array $claims): array
+{
+    $card = $claims['card'] ?? null;
+    if (!\is_array($card) || !\in_array($card['type'] ?? null, ['mr', 'branch'], true)
+        || !\is_string($card['project'] ?? null) || !\is_string($card['ref'] ?? null) || '' === $card['ref']) {
+        throw new HttpError('Token without valid card', 403);
+    }
+    if ('mr' === $card['type'] && !preg_match('/^[1-9][0-9]*$/', $card['ref'])) {
+        throw new HttpError('Token without valid card', 403);
+    }
+
+    return $card;
+}
+
+function card_label(array $card): string
+{
+    return sprintf('%s %s%s', '' !== $card['project'] ? $card['project'] : '(no project)', 'mr' === $card['type'] ? '!' : '', $card['ref']);
+}
+
+/** Same grouping rules as the dashboard (ReviewEnvironmentProvider::group). */
+function card_matches(array $labels, array $card): bool
+{
+    $type = 'branch' === ($labels['review.type'] ?? 'mr') ? 'branch' : 'mr';
+    if ($type !== $card['type'] || ($labels['review.project'] ?? '') !== $card['project']) {
+        return false;
+    }
+
+    return 'branch' === $type
+        ? ($labels['review.branch'] ?? '') === $card['ref']
+        : (int) ($labels['review.mr'] ?? 0) === (int) $card['ref'];
+}
+
+// --- Docker API --------------------------------------------------------------------------
+
+/**
+ * @param list<array{0: string, 1: string, 2?: array<string, scalar>, 3?: int}> $requests method, path, query, timeout
+ *
+ * @return list<array{status: int, body: string, error: ?string}>
+ */
+function docker_multi(array $requests, int $maxBytes = 4 << 20): array
+{
+    $multi = curl_multi_init();
+    $handles = [];
+    $bodies = [];
+    foreach ($requests as $i => $request) {
+        [$method, $path] = $request;
+        $query = $request[2] ?? [];
+        $bodies[$i] = '';
+        $ch = curl_init('http://docker'.$path.($query ? '?'.http_build_query($query) : ''));
+        curl_setopt_array($ch, [
+            \CURLOPT_UNIX_SOCKET_PATH => SOCKET,
+            \CURLOPT_CUSTOMREQUEST => $method,
+            \CURLOPT_TIMEOUT => $request[3] ?? 10,
+            \CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$bodies, $i, $maxBytes): int {
+                if (\strlen($bodies[$i]) + \strlen($chunk) > $maxBytes) {
+                    return 0; // aborts the transfer
+                }
+                $bodies[$i] .= $chunk;
+
+                return \strlen($chunk);
+            },
+        ]);
+        if ('POST' === $method) {
+            curl_setopt($ch, \CURLOPT_POSTFIELDS, '');
+        }
+        curl_multi_add_handle($multi, $ch);
+        $handles[$i] = $ch;
+    }
+
+    do {
+        $status = curl_multi_exec($multi, $active);
+        if ($active) {
+            curl_multi_select($multi);
+        }
+    } while ($active && \CURLM_OK === $status);
+
+    $results = [];
+    while (false !== ($info = curl_multi_info_read($multi))) {
+        $i = array_search($info['handle'], $handles, true);
+        $results[$i] = \CURLE_OK === $info['result'] ? null : (\CURLE_WRITE_ERROR === $info['result'] ? 'response too large' : curl_strerror($info['result']));
+    }
+
+    $out = [];
+    foreach ($handles as $i => $ch) {
+        $out[$i] = [
+            'status' => (int) curl_getinfo($ch, \CURLINFO_RESPONSE_CODE),
+            'body' => $bodies[$i],
+            'error' => $results[$i] ?? null,
+        ];
+        curl_multi_remove_handle($multi, $ch);
+    }
+    curl_multi_close($multi);
+    ksort($out);
+
+    return array_values($out);
+}
+
+function docker(string $method, string $path, array $query = [], int $timeout = 10, int $maxBytes = 4 << 20): array
+{
+    $result = docker_multi([[$method, $path, $query, $timeout]], $maxBytes)[0];
+    if (null !== $result['error']) {
+        throw new HttpError('Docker API: '.$result['error'], 502);
+    }
+
+    return $result;
+}
+
+function docker_error(array $result): string
+{
+    return json_decode($result['body'], true)['message'] ?? ('HTTP '.$result['status']);
+}
+
+/**
+ * @param list<string> $labelFilters
+ *
+ * @return list<array<string, mixed>>
+ */
+function list_containers(array $labelFilters): array
+{
+    $result = docker('GET', '/containers/json', ['all' => '1', 'filters' => json_encode(['label' => $labelFilters])]);
+    if (200 !== $result['status']) {
+        throw new HttpError('Docker API: '.docker_error($result), 502);
+    }
+
+    return json_decode($result['body'], true, 512, \JSON_THROW_ON_ERROR);
+}
+
+/** Only what the dashboard needs: review labels and the compose project / service. */
+function slim(array $c): array
+{
+    $labels = array_filter(
+        $c['Labels'] ?? [],
+        static fn (string $key): bool => str_starts_with($key, 'review.') || \in_array($key, ['com.docker.compose.project', 'com.docker.compose.service'], true),
+        \ARRAY_FILTER_USE_KEY,
+    );
+
+    return [
+        'Id' => $c['Id'] ?? '',
+        'Names' => $c['Names'] ?? [],
+        'Labels' => $labels,
+        'State' => $c['State'] ?? 'unknown',
+        'Status' => $c['Status'] ?? '',
+        'Created' => $c['Created'] ?? 0,
+    ];
+}
+
+/**
+ * @return list<array<string, mixed>>
+ */
+function card_containers(array $card): array
+{
+    $filters = 'branch' === $card['type']
+        ? ['review.type=branch', 'review.branch='.$card['ref']]
+        : ['review.mr='.(int) $card['ref']];
+
+    return array_values(array_filter(
+        list_containers($filters),
+        static fn (array $c): bool => card_matches($c['Labels'] ?? [], $card),
+    ));
+}
+
+function container_name(array $c): string
+{
+    return ltrim($c['Names'][0] ?? substr($c['Id'] ?? '', 0, 12), '/');
+}
+
+// --- Logs ----------------------------------------------------------------------------------
+
+/**
+ * @return ?array{0: int, 1: int} seconds and nanoseconds of an RFC 3339 timestamp
+ */
+function parse_ts(string $ts): ?array
+{
+    if (!preg_match('/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/', $ts, $m)) {
+        return null;
+    }
+    $date = DateTimeImmutable::createFromFormat('Y-m-d\TH:i:sP', $m[1].('Z' === $m[3] ? '+00:00' : $m[3]));
+
+    return false === $date ? null : [$date->getTimestamp(), (int) str_pad($m[2], 9, '0')];
+}
+
+/**
+ * Splits Docker's log stream (multiplexed with 8-byte frame headers, raw for TTY containers)
+ * into lines with timestamp and stream.
+ *
+ * @return list<array{ts: string, stream: string, text: string}>
+ */
+function parse_logs(string $raw, bool $tty): array
+{
+    $chunks = [];
+    if ($tty) {
+        $chunks[] = ['stdout', $raw];
+    } else {
+        $offset = 0;
+        $length = \strlen($raw);
+        while ($offset + 8 <= $length) {
+            $size = unpack('N', $raw, $offset + 4)[1];
+            $chunks[] = [2 === \ord($raw[$offset]) ? 'stderr' : 'stdout', substr($raw, $offset + 8, $size)];
+            $offset += 8 + $size;
+        }
+    }
+
+    $lines = [];
+    $ts = '';
+    foreach ($chunks as [$stream, $payload]) {
+        foreach (explode("\n", $payload) as $i => $line) {
+            if ('' === $line && $i > 0) {
+                continue; // trailing newline
+            }
+            $line = rtrim($line, "\r");
+            if (preg_match('/^(\d{4}-\d\d-\d\dT[0-9:.]+(?:Z|[+-]\d\d:\d\d)) ?(.*)$/s', $line, $m)) {
+                [, $ts, $line] = $m;
+            }
+            $lines[] = ['ts' => $ts, 'stream' => $stream, 'text' => $line];
+        }
+    }
+
+    return $lines;
+}
+
+function handle_logs(array $claims): never
+{
+    $card = card_from_claims($claims);
+
+    $name = (string) ($_GET['container'] ?? '');
+    if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/', $name)) {
+        throw new HttpError('Invalid container name', 400);
+    }
+    $tail = (int) ($_GET['tail'] ?? DEFAULT_TAIL);
+    $tail = max(1, min(MAX_TAIL, $tail > 0 ? $tail : DEFAULT_TAIL));
+
+    $since = null;
+    if ('' !== ($_GET['since'] ?? '')) {
+        $since = parse_ts((string) $_GET['since']) ?? throw new HttpError('Invalid since timestamp', 400);
+    }
+
+    $inspect = docker('GET', '/containers/'.rawurlencode($name).'/json');
+    if (404 === $inspect['status']) {
+        throw new HttpError('Container not found', 404);
+    }
+    if (200 !== $inspect['status']) {
+        throw new HttpError('Docker API: '.docker_error($inspect), 502);
+    }
+    $container = json_decode($inspect['body'], true, 512, \JSON_THROW_ON_ERROR);
+    // The same answer as for a missing container, so tokens can't probe other containers
+    if (!card_matches($container['Config']['Labels'] ?? [], $card)) {
+        throw new HttpError('Container not found', 404);
+    }
+    $tty = (bool) ($container['Config']['Tty'] ?? false);
+
+    $query = ['stdout' => '1', 'stderr' => '1', 'timestamps' => '1', 'tail' => (string) $tail];
+    if (null !== $since) {
+        $query['since'] = sprintf('%d.%09d', ...$since);
+    }
+    $result = docker('GET', '/containers/'.rawurlencode($container['Id']).'/logs', $query, 20, MAX_LOG_BYTES);
+    if (200 !== $result['status']) {
+        throw new HttpError('Docker API: '.docker_error($result), 502);
+    }
+
+    $lines = parse_logs($result['body'], $tty);
+    if (null !== $since) {
+        // Docker includes entries at exactly "since", the client already has them
+        $lines = array_values(array_filter($lines, static fn (array $l): bool => (parse_ts($l['ts']) ?? [\PHP_INT_MAX, 0]) > $since));
+    }
+
+    respond(200, [
+        'container' => ltrim($container['Name'] ?? $name, '/'),
+        'state' => $container['State']['Status'] ?? 'unknown',
+        'lines' => $lines,
+    ]);
+}
+
+// --- Stop / start --------------------------------------------------------------------------
+
+function handle_control(string $action, array $claims): never
+{
+    $card = card_from_claims($claims);
+    $user = \is_string($claims['sub'] ?? null) && '' !== $claims['sub'] ? $claims['sub'] : 'anonymous';
+
+    $containers = card_containers($card);
+    if (!$containers) {
+        throw new HttpError('No containers found for '.card_label($card), 404);
+    }
+
+    // Start sub-services (database, …) before the apps that depend on them
+    $phases = 'stop' === $action
+        ? [$containers]
+        : [
+            array_filter($containers, static fn (array $c): bool => 'app' !== ($c['Labels']['review.role'] ?? 'app')),
+            array_filter($containers, static fn (array $c): bool => 'app' === ($c['Labels']['review.role'] ?? 'app')),
+        ];
+
+    $report = [];
+    $ok = true;
+    foreach ($phases as $phase) {
+        $phase = array_values($phase);
+        if (!$phase) {
+            continue;
+        }
+        $results = docker_multi(array_map(
+            static fn (array $c): array => 'stop' === $action
+                ? ['POST', '/containers/'.$c['Id'].'/stop', ['t' => STOP_TIMEOUT], STOP_TIMEOUT + 20]
+                : ['POST', '/containers/'.$c['Id'].'/start', [], 30],
+            $phase,
+        ));
+        foreach ($phase as $i => $c) {
+            $r = $results[$i];
+            $result = match (true) {
+                null !== $r['error'] => 'error: '.$r['error'],
+                204 === $r['status'] => 'stop' === $action ? 'stopped' : 'started',
+                304 === $r['status'] => 'stop' === $action ? 'already stopped' : 'already running',
+                default => 'error: '.docker_error($r),
+            };
+            $ok = $ok && !str_starts_with($result, 'error');
+            $report[] = ['container' => container_name($c), 'result' => $result];
+        }
+    }
+
+    audit(sprintf('%s %s by %s: %s', $action, card_label($card), $user,
+        implode(', ', array_map(static fn (array $r): string => $r['container'].' '.$r['result'], $report))));
+
+    respond($ok ? 200 : 502, ['ok' => $ok, 'action' => $action, 'containers' => $report]);
+}
+
+// --- Router --------------------------------------------------------------------------------
+
+function bearer_token(): string
+{
+    foreach (getallheaders() as $name => $value) {
+        if ('authorization' === strtolower($name) && preg_match('/^Bearer\s+(\S+)$/i', $value, $m)) {
+            return $m[1];
+        }
+    }
+    throw new HttpError('Token required', 401);
+}
+
+try {
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', \PHP_URL_PATH);
+
+    if ('/health' === $path) {
+        respond(200, ['ok' => true]);
+    }
+
+    match ([$method, $path]) {
+        ['GET', '/containers'] => (static function (): never {
+            verify_token(bearer_token(), 'list');
+            $containers = [];
+            // Docker ANDs label filters, so MR and branch containers need one request each
+            foreach (['review.mr', 'review.type=branch'] as $filter) {
+                foreach (list_containers([$filter]) as $c) {
+                    $containers[$c['Id']] = slim($c);
+                }
+            }
+            respond(200, array_values($containers));
+        })(),
+        ['GET', '/logs'] => handle_logs(verify_token(bearer_token(), 'logs')),
+        ['POST', '/stop'] => handle_control('stop', verify_token(bearer_token(), 'stop')),
+        ['POST', '/start'] => handle_control('start', verify_token(bearer_token(), 'start')),
+        default => throw new HttpError('Not found', 404),
+    };
+} catch (HttpError $e) {
+    respond($e->getCode() ?: 500, ['error' => $e->getMessage()]);
+} catch (Throwable $e) {
+    audit('Internal error: '.$e->getMessage());
+    respond(500, ['error' => 'Internal gateway error']);
+}
