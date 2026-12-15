@@ -10,6 +10,7 @@ declare(strict_types=1);
  *
  *   GET  /containers            scope "list"   all review containers (slimmed down)
  *   GET  /logs?container=NAME   scope "logs"   logs of one container of the card (like `docker logs -t`)
+ *   GET  /logs/stream?…         scope "logs"   new log lines as they arrive (like `docker logs -f`), NDJSON
  *   POST /stop                  scope "stop"   stops all containers of the card
  *   POST /start                 scope "start"  starts all containers of the card (services first)
  *   GET  /health                no token
@@ -27,6 +28,9 @@ const DEFAULT_TAIL = 500;
 const MAX_TAIL = 5000;
 const MAX_LOG_BYTES = 8 << 20;
 const STOP_TIMEOUT = 10;
+// A live stream ends after this many seconds (or when its token expires), the client reconnects
+const STREAM_MAX_SECONDS = 300;
+const STREAM_PING_SECONDS = 15;
 
 final class HttpError extends RuntimeException
 {
@@ -63,7 +67,7 @@ function b64url_decode(string $data): string
  */
 function verify_token(string $jwt, string $scope): array
 {
-    $secret = (string) getenv('GATEWAY_SECRET');
+    $secret = (string) ($_SERVER['GATEWAY_SECRET'] ?? getenv('GATEWAY_SECRET'));
     if (\strlen($secret) < 32) {
         throw new HttpError('Gateway not configured (GATEWAY_SECRET missing or too short)', 500);
     }
@@ -323,20 +327,16 @@ function parse_logs(string $raw, bool $tty): array
     return $lines;
 }
 
-function handle_logs(array $claims): never
+/**
+ * The container NAME of the card from the query, inspected.
+ *
+ * @return array<string, mixed>
+ */
+function requested_container(array $card): array
 {
-    $card = card_from_claims($claims);
-
     $name = (string) ($_GET['container'] ?? '');
     if (!preg_match('/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/', $name)) {
         throw new HttpError('Invalid container name', 400);
-    }
-    $tail = (int) ($_GET['tail'] ?? DEFAULT_TAIL);
-    $tail = max(1, min(MAX_TAIL, $tail > 0 ? $tail : DEFAULT_TAIL));
-
-    $since = null;
-    if ('' !== ($_GET['since'] ?? '')) {
-        $since = parse_ts((string) $_GET['since']) ?? throw new HttpError('Invalid since timestamp', 400);
     }
 
     $inspect = docker('GET', '/containers/'.rawurlencode($name).'/json');
@@ -351,7 +351,42 @@ function handle_logs(array $claims): never
     if (!card_matches($container['Config']['Labels'] ?? [], $card)) {
         throw new HttpError('Container not found', 404);
     }
-    $tty = (bool) ($container['Config']['Tty'] ?? false);
+
+    return $container;
+}
+
+/**
+ * @return ?array{0: int, 1: int} the "since" query parameter
+ */
+function requested_since(): ?array
+{
+    if ('' === ($_GET['since'] ?? '')) {
+        return null;
+    }
+
+    return parse_ts((string) $_GET['since']) ?? throw new HttpError('Invalid since timestamp', 400);
+}
+
+/**
+ * Docker includes entries at exactly "since", the client already has them.
+ *
+ * @param list<array{ts: string, stream: string, text: string}> $lines
+ */
+function newer_than(array $lines, ?array $since): array
+{
+    if (null === $since) {
+        return $lines;
+    }
+
+    return array_values(array_filter($lines, static fn (array $l): bool => (parse_ts($l['ts']) ?? [\PHP_INT_MAX, 0]) > $since));
+}
+
+function handle_logs(array $claims): never
+{
+    $container = requested_container(card_from_claims($claims));
+    $since = requested_since();
+    $tail = (int) ($_GET['tail'] ?? DEFAULT_TAIL);
+    $tail = max(1, min(MAX_TAIL, $tail > 0 ? $tail : DEFAULT_TAIL));
 
     $query = ['stdout' => '1', 'stderr' => '1', 'timestamps' => '1', 'tail' => (string) $tail];
     if (null !== $since) {
@@ -362,17 +397,119 @@ function handle_logs(array $claims): never
         throw new HttpError('Docker API: '.docker_error($result), 502);
     }
 
-    $lines = parse_logs($result['body'], $tty);
-    if (null !== $since) {
-        // Docker includes entries at exactly "since", the client already has them
-        $lines = array_values(array_filter($lines, static fn (array $l): bool => (parse_ts($l['ts']) ?? [\PHP_INT_MAX, 0]) > $since));
-    }
-
     respond(200, [
-        'container' => ltrim($container['Name'] ?? $name, '/'),
+        'container' => ltrim($container['Name'] ?? '', '/'),
         'state' => $container['State']['Status'] ?? 'unknown',
-        'lines' => $lines,
+        'lines' => newer_than(parse_logs($result['body'], (bool) ($container['Config']['Tty'] ?? false)), $since),
     ]);
+}
+
+/**
+ * Live log stream (Docker follow=1) as NDJSON, one object per line:
+ *   {"lines": [...]}            new log lines
+ *   {"ping": true}              keep-alive every few seconds
+ *   {"end": "reason", ...}      the stream ends (container stopped, time limit, token expiry)
+ * Without "since" only new lines are sent; the client loads the history via /logs first.
+ */
+function handle_logs_stream(array $claims): never
+{
+    $container = requested_container(card_from_claims($claims));
+    $since = requested_since();
+    $tty = (bool) ($container['Config']['Tty'] ?? false);
+
+    $query = ['stdout' => '1', 'stderr' => '1', 'timestamps' => '1', 'follow' => '1'];
+    if (null !== $since) {
+        $query += ['since' => sprintf('%d.%09d', ...$since), 'tail' => 'all'];
+    } else {
+        $query['tail'] = '0';
+    }
+    $deadline = min(time() + STREAM_MAX_SECONDS, (int) $claims['exp']);
+
+    set_time_limit(0);
+    http_response_code(200);
+    header('Content-Type: application/x-ndjson');
+    header('Cache-Control: no-store');
+    header('X-Accel-Buffering: no');
+
+    $send = static function (array $message): void {
+        echo json_encode($message, \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE | \JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+        flush();
+    };
+    $send(['container' => ltrim($container['Name'] ?? '', '/'), 'state' => $container['State']['Status'] ?? 'unknown']);
+
+    // Docker frames (or raw TTY output) may be split across chunks: only complete ones are parsed
+    $buffer = '';
+    $status = 0;
+    $ch = curl_init('http://docker/containers/'.rawurlencode($container['Id']).'/logs?'.http_build_query($query));
+    curl_setopt_array($ch, [
+        \CURLOPT_UNIX_SOCKET_PATH => SOCKET,
+        \CURLOPT_HEADERFUNCTION => static function ($ch, string $header) use (&$status): int {
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#', $header, $m)) {
+                $status = (int) $m[1];
+            }
+
+            return \strlen($header);
+        },
+        \CURLOPT_WRITEFUNCTION => static function ($ch, string $chunk) use (&$buffer, &$status, $tty, $since, $send): int {
+            $buffer .= $chunk;
+            if (200 !== $status) {
+                return \strlen($chunk); // error body, read after the transfer
+            }
+            if ($tty) {
+                $end = strrpos($buffer, "\n");
+                if (false === $end) {
+                    return \strlen($chunk);
+                }
+                $complete = substr($buffer, 0, $end + 1);
+                $buffer = substr($buffer, $end + 1);
+            } else {
+                $offset = 0;
+                while (\strlen($buffer) - $offset >= 8) {
+                    $size = unpack('N', $buffer, $offset + 4)[1];
+                    if (\strlen($buffer) - $offset < 8 + $size) {
+                        break;
+                    }
+                    $offset += 8 + $size;
+                }
+                $complete = substr($buffer, 0, $offset);
+                $buffer = substr($buffer, $offset);
+            }
+            $lines = newer_than(parse_logs($complete, $tty), $since);
+            if ($lines) {
+                $send(['lines' => $lines]);
+            }
+
+            return \strlen($chunk);
+        },
+    ]);
+
+    $multi = curl_multi_init();
+    curl_multi_add_handle($multi, $ch);
+    $lastPing = time();
+    $end = 'time limit';
+    do {
+        curl_multi_exec($multi, $active);
+        if (!$active) {
+            $end = 200 === $status ? 'container stopped' : 'Docker API: '.(json_decode($buffer, true)['message'] ?? 'HTTP '.$status);
+            break;
+        }
+        curl_multi_select($multi, 1.0);
+        if (time() - $lastPing >= STREAM_PING_SECONDS) {
+            $send(['ping' => true]);
+            $lastPing = time();
+        }
+        if (connection_aborted()) {
+            $end = null;
+            break;
+        }
+    } while (time() < $deadline);
+
+    curl_multi_remove_handle($multi, $ch);
+    curl_multi_close($multi);
+    if (null !== $end) {
+        $send(['end' => $end]);
+    }
+    exit;
 }
 
 // --- Stop / start --------------------------------------------------------------------------
@@ -460,6 +597,7 @@ try {
             respond(200, array_values($containers));
         })(),
         ['GET', '/logs'] => handle_logs(verify_token(bearer_token(), 'logs')),
+        ['GET', '/logs/stream'] => handle_logs_stream(verify_token(bearer_token(), 'logs')),
         ['POST', '/stop'] => handle_control('stop', verify_token(bearer_token(), 'stop')),
         ['POST', '/start'] => handle_control('start', verify_token(bearer_token(), 'start')),
         default => throw new HttpError('Not found', 404),

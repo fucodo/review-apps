@@ -1,9 +1,12 @@
 /**
- * <review-logs token="…" containers="/api/logs/containers" logs="/api/logs" renew="/api/logs/token">
+ * <review-logs token="…" containers="/api/logs/containers" logs="/api/logs" stream="/api/logs/stream" renew="/api/logs/token">
  *
  * Shows the logs of the containers of one card, like `docker logs -t`: the last N lines, then
- * (with "Follow") every few seconds only the lines added since the last one. The short-lived
- * token is sent as X-Review-Token and renewed before it expires.
+ * (with "Follow") new lines live like `docker logs -f`. The live stream (NDJSON) is read with
+ * fetch(), because EventSource can't send the token header; it ends after a few minutes or when
+ * the container stops and is reopened from the last line seen. If streaming keeps failing
+ * (e.g. a buffering proxy), the page falls back to fetching new lines every few seconds.
+ * The short-lived token is sent as X-Review-Token and renewed before it expires.
  * Colors come from the page via CSS custom properties (--fg, --muted, --line, …).
  */
 
@@ -22,6 +25,7 @@ const STYLE = `
 `;
 
 const POLL_SECONDS = 3;
+const STREAM_FAILURES_BEFORE_POLLING = 3;
 const MAX_LINES = 20000;
 const TAILS = [100, 500, 1000, 5000];
 
@@ -60,10 +64,13 @@ class ReviewLogs extends HTMLElement {
   #renewTimer = null;
   #pollTimer = null;
   #abort = null;
+  #streamAbort = null;
+  #streamFailures = 0;
+  #polling = false;
   #containers = [];
   #lines = [];
   #ui = {};
-  #onVisibility = () => (document.hidden ? this.#stopPolling() : this.#poll());
+  #onVisibility = () => (document.hidden ? this.#stopPolling() : this.#follow());
 
   constructor() {
     super();
@@ -94,7 +101,7 @@ class ReviewLogs extends HTMLElement {
     });
     ui.follow.addEventListener('change', () => {
       prefs.set('follow', ui.follow.checked);
-      ui.follow.checked ? this.#poll() : this.#stopPolling();
+      ui.follow.checked ? this.#follow() : this.#stopPolling();
     });
     ui.reload.addEventListener('click', () => this.#start());
 
@@ -180,6 +187,99 @@ class ReviewLogs extends HTMLElement {
     }
   }
 
+  // --- Live stream ---------------------------------------------------------------------------
+
+  /** Starts following: live stream, or fetching new lines periodically if streaming failed. */
+  #follow() {
+    this.#stopPolling();
+    if (!this.#ui.follow.checked || document.hidden || !this.#ui.select.value) return;
+    this.#polling ? this.#poll() : this.#stream();
+  }
+
+  async #openStream(container, retry = true) {
+    const url = new URL(this.getAttribute('stream'), location.href);
+    url.searchParams.set('container', container);
+    const since = this.#lines.at(-1)?.ts;
+    if (since) url.searchParams.set('since', since);
+
+    const res = await fetch(url, {
+      headers: { Accept: 'application/x-ndjson', 'X-Review-Token': this.#token },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: this.#streamAbort.signal,
+    });
+    if (res.status === 401 && retry) {
+      await this.#renew();
+      return this.#openStream(container, false);
+    }
+    if (res.status === 401) throw new TokenError('Access expired – reload the page.');
+    if (!res.ok || !res.body) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return res;
+  }
+
+  async #stream() {
+    const abort = (this.#streamAbort = new AbortController());
+    const container = this.#ui.select.value;
+    let end = null;
+    try {
+      const res = await this.#openStream(container);
+      this.#status(`live · ${this.#lines.length} lines`);
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const parts = buffer.split('\n');
+        buffer = parts.pop();
+        for (const part of parts) {
+          if (!part) continue;
+          const msg = JSON.parse(part);
+          if (msg.lines) {
+            this.#append(msg.lines);
+            this.#streamFailures = 0;
+          }
+          if (msg.end) end = msg.end;
+          const state = msg.state && msg.state !== 'running' ? ` · container ${msg.state}` : '';
+          if (msg.lines || msg.state) this.#status(`live · ${this.#lines.length} lines${state}`);
+        }
+      }
+      if (!end) throw new Error('stream interrupted');
+    } catch (e) {
+      if (abort.signal.aborted) return;
+      if (e instanceof TokenError) {
+        this.#fail(e);
+        return;
+      }
+      if (++this.#streamFailures >= STREAM_FAILURES_BEFORE_POLLING) {
+        // Streaming doesn't get through (proxy, network): fetch new lines periodically instead
+        this.#polling = true;
+        this.#status('Live stream unavailable, refreshing every few seconds', true);
+        this.#scheduleNext();
+        return;
+      }
+      end = null;
+    }
+    if (abort.signal.aborted) return;
+
+    // Reopen: right away after the time limit, after a pause if the container stopped or on errors
+    let delay = 0;
+    if (end === 'container stopped') {
+      delay = 5000;
+      this.#status(`${this.#lines.length} lines · container stopped, waiting for it to start`);
+    } else if (end === null) {
+      delay = 2000 * this.#streamFailures;
+      this.#status(`Live stream interrupted, reconnecting …`, true);
+    } else if (end !== 'time limit') {
+      delay = 5000;
+      this.#status(end, true);
+    }
+    this.#pollTimer = setTimeout(() => this.#follow(), delay);
+  }
+
   // --- Loading -------------------------------------------------------------------------------
 
   async #start() {
@@ -217,16 +317,17 @@ class ReviewLogs extends HTMLElement {
       this.#fail(e);
       return;
     }
-    this.#scheduleNext();
+    this.#follow();
   }
 
-  /** Follow: fetches only lines newer than the last one. */
+  /** Follow without streaming: fetches only lines newer than the last one. */
   async #poll() {
     this.#stopPolling();
     if (!this.#ui.follow.checked || document.hidden || !this.#ui.select.value) return;
     const since = this.#lines.at(-1)?.ts;
     if (!since) {
-      this.#load();
+      // Nothing to continue from yet: load the last lines again a bit later
+      this.#pollTimer = setTimeout(() => this.#load(), POLL_SECONDS * 1000);
       return;
     }
     try {
@@ -246,11 +347,14 @@ class ReviewLogs extends HTMLElement {
     if (this.#ui.follow.checked && !document.hidden) this.#pollTimer = setTimeout(() => this.#poll(), POLL_SECONDS * 1000);
   }
 
+  /** Stops following (stream or periodic fetching) and any request in flight. */
   #stopPolling() {
     clearTimeout(this.#pollTimer);
     this.#pollTimer = null;
     this.#abort?.abort();
     this.#abort = null;
+    this.#streamAbort?.abort();
+    this.#streamAbort = null;
   }
 
   // --- Rendering -----------------------------------------------------------------------------

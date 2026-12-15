@@ -45,7 +45,8 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     read_only: true
-    tmpfs: [/tmp]
+    # Caddy (FrankenPHP) writes its runtime state here
+    tmpfs: [/tmp, "/config/caddy:mode=1777", "/data/caddy:mode=1777"]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     networks: [gateway]

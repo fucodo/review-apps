@@ -128,7 +128,9 @@ The logo is also used as favicon (`/icon`, `/favicon.ico`) and app icon (web man
 
 ## Logs, stop and start
 
-Every card in the dashboard has a **Logs** button. It opens a page with the logs of all containers of the card (all variants), like `docker logs -t`: pick the container and the number of lines; with *Follow* new lines are fetched every 3 seconds. The page links directly to a container via `#container=<name>`.
+Every card in the dashboard has a **Logs** button. It opens a page with the logs of all containers of the card (all variants), like `docker logs -t`: pick the container and the number of lines; with *Follow* new lines appear live, like `docker logs -f`. The page links directly to a container via `#container=<name>`.
+
+The live stream runs from the gateway through the dashboard to the browser (NDJSON over a normal HTTP response, so Traefik needs no configuration). A stream ends after 5 minutes or when the container stops, and the page reopens it from the last line it has, so nothing is lost. While the tab is hidden, no stream is open. If streaming keeps failing, e.g. behind a buffering proxy, the page fetches new lines every 3 seconds instead. Every open stream occupies one PHP thread in the dashboard and one in the gateway (FrankenPHP, `max_threads 64` each).
 
 **Stop** / **Start** act on the whole card, i.e. all containers of all variants (start: sub-services before the app). Stopped containers keep their data and stay stopped across Docker restarts. GitLab still lists the environment as available, and the next deployment starts it again.
 
@@ -207,7 +209,7 @@ git pull && sudo ./install.sh        # update
 | `dynamic/review-auth.yml` | Active auth middleware (generated from `templates/`) | no |
 | `templates/` | Middleware templates per auth mode | yes |
 | `dashboard/` | Dashboard (Symfony app on FrankenPHP, built as an image by `install.sh`) | yes |
-| `gateway/` | Docker gateway (single PHP script, built as an image by `install.sh`) | yes |
+| `gateway/` | Docker gateway (single PHP script on FrankenPHP, built as an image by `install.sh`) | yes |
 
 ## Security
 

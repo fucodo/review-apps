@@ -15,6 +15,8 @@ use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
 use Symfony\Component\Routing\Attribute\Route;
 
 /**
@@ -23,6 +25,9 @@ use Symfony\Component\Routing\Attribute\Route;
  * The page gets a short-lived "logs" token for its card. The API endpoints only accept this
  * token (header X-Review-Token) and pass it on to the gateway, which checks it again and only
  * serves containers of that card. The page renews the token before it expires.
+ *
+ * "Follow" streams new lines live (/api/logs/stream, passed through from the gateway). Every open
+ * stream occupies one PHP thread in the dashboard and one in the gateway (FrankenPHP max_threads).
  */
 final class LogsController extends AbstractController
 {
@@ -126,6 +131,56 @@ final class LogsController extends AbstractController
         );
 
         return $this->noStore(new JsonResponse($result['data'], $result['status']));
+    }
+
+    /**
+     * Live log lines as NDJSON, see handle_logs_stream() in gateway/index.php.
+     * ?container=<name>&since=<timestamp of the last line already shown>
+     */
+    #[Route('/api/logs/stream', name: 'api_logs_stream', methods: ['GET'])]
+    public function liveLogs(Request $request): Response
+    {
+        $card = $this->card($request);
+        if ($card instanceof JsonResponse) {
+            return $card;
+        }
+
+        $since = $request->query->getString('since');
+        try {
+            $upstream = $this->gateway->logStream(
+                (string) $request->headers->get(self::TOKEN_HEADER),
+                $request->query->getString('container'),
+                '' !== $since ? $since : null,
+            );
+            $status = $upstream->getStatusCode();
+            if (200 !== $status) {
+                return $this->noStore(new JsonResponse($upstream->toArray(false), $status));
+            }
+        } catch (ExceptionInterface $e) {
+            return $this->noStore(new JsonResponse(['error' => 'Docker gateway unreachable ('.$e->getMessage().')'], Response::HTTP_BAD_GATEWAY));
+        }
+
+        return new StreamedResponse(function () use ($upstream): void {
+            set_time_limit(0);
+            try {
+                foreach ($this->gateway->chunks($upstream) as $chunk) {
+                    echo $chunk;
+                    flush();
+                    // The browser went away: stop reading, which closes the gateway's stream
+                    if (connection_aborted()) {
+                        break;
+                    }
+                }
+            } catch (ExceptionInterface) {
+                echo json_encode(['end' => 'Docker gateway connection lost']), "\n";
+            } finally {
+                $upstream->cancel();
+            }
+        }, Response::HTTP_OK, [
+            'Content-Type' => 'application/x-ndjson',
+            'Cache-Control' => 'no-store',
+            'X-Accel-Buffering' => 'no',
+        ]);
     }
 
     /** The card of the request's logs token, or an error response. */

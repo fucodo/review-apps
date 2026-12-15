@@ -8,6 +8,7 @@ use App\Security\TokenSigner;
 use Symfony\Component\DependencyInjection\Attribute\Target;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
 
 /**
  * Client of the Docker gateway (gateway/index.php), the only service with Docker socket access.
@@ -49,6 +50,39 @@ final class Gateway
             'timeout' => 10,
             'max_duration' => 30,
         ]);
+    }
+
+    /**
+     * Opens the gateway's live log stream (NDJSON). The caller passes it on chunk by chunk.
+     * The gateway sends a keep-alive line every 15 s and ends the stream after 5 minutes at most.
+     *
+     * @param string $token a "logs" token of the browser, passed on as is
+     */
+    public function logStream(string $token, string $container, ?string $since): ResponseInterface
+    {
+        return $this->client->request('GET', '/logs/stream', [
+            'auth_bearer' => $token,
+            'query' => array_filter(['container' => $container, 'since' => $since]),
+            'timeout' => 40,
+            'max_duration' => 330,
+            'buffer' => false,
+        ]);
+    }
+
+    /**
+     * The body of a logStream() response as it arrives.
+     *
+     * @return \Generator<string>
+     *
+     * @throws ExceptionInterface
+     */
+    public function chunks(ResponseInterface $response): \Generator
+    {
+        foreach ($this->client->stream($response) as $chunk) {
+            if (!$chunk->isTimeout()) {
+                yield $chunk->getContent();
+            }
+        }
     }
 
     /**
