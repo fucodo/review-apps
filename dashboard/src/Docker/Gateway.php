@@ -11,7 +11,7 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
 /**
- * Client of the Docker gateway (gateway/index.php), the only service with Docker socket access.
+ * Client of the Docker gateway (gateway/gateway.php), the only service with Docker socket access.
  * Every request carries a short-lived token scoped to the action and card.
  */
 final class Gateway
@@ -71,7 +71,7 @@ final class Gateway
 
     /**
      * Opens the gateway's stream of review container events (NDJSON), see handle_events() in
-     * gateway/index.php. It ends after 5 minutes at most, the caller reconnects.
+     * gateway/gateway.php. It ends after 5 minutes at most, the caller reconnects.
      */
     public function eventStream(): ResponseInterface
     {

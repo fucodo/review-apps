@@ -131,6 +131,8 @@ The logo is also used as favicon (`/icon`, `/favicon.ico`) and app icon (web man
 
 Every card in the dashboard has a **Logs** button. It opens a page with the logs of all containers of the card (all variants), like `docker logs -t`: pick the container and the number of lines; with *Follow* new lines appear live, like `docker logs -f`. The page links directly to a container via `#container=<name>`.
 
+The view stays fast with large logs: only the lines on screen (plus a few around them) are in the page, the rest is kept in memory, up to the last 100,000 lines per container (older ones are dropped). *Filter* shows only lines containing a text (case-insensitive), *Download* saves the loaded lines as a text file. While you scroll up, new lines don't move the view; at the bottom it follows them.
+
 The live stream runs from the gateway through the dashboard to the browser (NDJSON over a normal HTTP response, so Traefik needs no configuration). A stream ends after 5 minutes or when the container stops, and the page reopens it from the last line it has, so nothing is lost. While the tab is hidden, no stream is open. If streaming keeps failing, e.g. behind a buffering proxy, the page fetches new lines every 3 seconds instead. Every open stream occupies one PHP thread in the dashboard and one in the gateway (FrankenPHP, `max_threads 64` each).
 
 **Stop** / **Start** act on the whole card, i.e. all containers of all variants (start: sub-services before the app). Stopped containers keep their data and stay stopped across Docker restarts. GitLab still lists the environment as available, and the next deployment starts it again.
@@ -215,6 +217,20 @@ docker compose logs -f traefik       # certificate/routing problems
 git pull && sudo ./install.sh        # update
 ```
 
+## Tests
+
+```bash
+scripts/test.sh          # PHPUnit (dashboard + gateway) and the JavaScript tests of the log view
+scripts/test.sh --e2e    # plus the end-to-end test of the whole stack
+scripts/e2e.sh           # end-to-end test only
+```
+
+- `dashboard/tests/` – PHPUnit: unit tests (tokens, access policy, environment grouping and cache) and functional tests of the dashboard against a fake Docker gateway; `tests/js/` holds the `node --test` tests of the log buffer.
+- `gateway/tests/` – PHPUnit tests of the gateway functions (token checks, compatibility with the dashboard's tokens, which containers belong to a card, log parsing). They run with the dashboard's PHPUnit, the gateway itself has no dependencies.
+- `scripts/e2e.sh` builds the images and starts the infrastructure with Traefik and basic auth plus a fake MR stack, then checks login, header spoofing, cross-site protection, stop/start with `DASHBOARD_ADMINS`, live updates via Mercure and the logs (API, stream, token renewal). It works in a copy of the repository under its own compose project and network names on `127.0.0.1:18443` (`E2E_PORT`), so it can run next to a real installation, and removes everything afterwards (`E2E_KEEP=1` keeps it).
+
+`scripts/test.sh` uses PHP ≥ 8.4 with Composer and Node from the host if available, otherwise Docker.
+
 ## Files
 
 | Path | Content | In Git |
@@ -225,7 +241,8 @@ git pull && sudo ./install.sh        # update
 | `dynamic/review-auth.yml` | Active auth middleware (generated from `templates/`) | no |
 | `templates/` | Middleware templates per auth mode | yes |
 | `dashboard/` | Dashboard (Symfony app on FrankenPHP, built as an image by `install.sh`) | yes |
-| `gateway/` | Docker gateway (single PHP script on FrankenPHP, built as an image by `install.sh`) | yes |
+| `gateway/` | Docker gateway (plain PHP without dependencies on FrankenPHP: `gateway.php` functions, `public/index.php` routes; built as an image by `install.sh`) | yes |
+| `scripts/` | Test runner, end-to-end test, deploy user setup | yes |
 | `dashboard/Caddyfile` | Web server of the dashboard: PHP, Mercure hub, thread limit | yes |
 
 ## Security

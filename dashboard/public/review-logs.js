@@ -7,8 +7,14 @@
  * the container stops and is reopened from the last line seen. If streaming keeps failing
  * (e.g. a buffering proxy), the page falls back to fetching new lines every few seconds.
  * The short-lived token is sent as X-Review-Token and renewed before it expires.
+ *
+ * Any number of lines stays fast: they are kept in memory (LogBuffer) and only the lines in view
+ * are in the DOM (virtual scrolling with a fixed line height, so lines don't wrap). Because the
+ * browser's search only sees rendered lines, there is a filter field and a download of all lines.
  * Colors come from the page via CSS custom properties (--fg, --muted, --line, …).
  */
+
+import { LogBuffer, TIMESTAMP_WIDTH, formatLine, splitNdjson, visibleRange } from './log-buffer.js';
 
 const STYLE = `
   :host { display:flex; flex-direction:column; gap:10px; min-height:0; }
@@ -19,14 +25,24 @@ const STYLE = `
   label { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
   .status { color:var(--muted); margin-left:auto; }
   .status.error { color:var(--bad); }
-  pre { flex:1; min-height:200px; margin:0; overflow:auto; padding:10px 12px; background:var(--card); border:1px solid var(--line); border-radius:8px;
-        font:12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
-  .empty { color:var(--muted); }
+  input[type=search] { font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:3px 8px; width:12rem; }
+  .viewport { flex:1; min-height:200px; position:relative; overflow:auto; background:var(--card); border:1px solid var(--line); border-radius:8px; contain:content; }
+  .viewport:focus-visible { outline:2px solid var(--link); outline-offset:1px; }
+  .sizer { pointer-events:none; }
+  .rows { position:absolute; top:0; left:0; margin:0; padding:0 12px; min-width:100%; box-sizing:border-box; will-change:transform;
+          font:12.5px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:pre; tab-size:4; }
+  .empty { position:absolute; inset:10px 12px; color:var(--muted); }
 `;
+
+/** Fixed line height in px (CSS .rows), the base of the virtual scrolling. */
+const LINE_HEIGHT = 18;
+/** Vertical padding at the top and bottom of the log area. */
+const PADDING = 10;
 
 const POLL_SECONDS = 3;
 const STREAM_FAILURES_BEFORE_POLLING = 3;
-const MAX_LINES = 20000;
+/** Lines kept in memory; older ones are dropped (100 000 × 18 px stays far below browser limits). */
+const MAX_LINES = 100_000;
 const TAILS = [100, 500, 1000, 5000];
 
 function h(tag, attrs = {}, ...children) {
@@ -68,7 +84,12 @@ class ReviewLogs extends HTMLElement {
   #streamFailures = 0;
   #polling = false;
   #containers = [];
-  #lines = [];
+  #buffer = new LogBuffer(MAX_LINES);
+  #frame = null;
+  #filterTimer = null;
+  #emptyText = '';
+  #live = false;
+  #state = '';
   #ui = {};
   #onVisibility = () => (document.hidden ? this.#stopPolling() : this.#follow());
 
@@ -80,8 +101,13 @@ class ReviewLogs extends HTMLElement {
     ui.timestamps = h('input', { type: 'checkbox' });
     ui.follow = h('input', { type: 'checkbox' });
     ui.reload = h('button', { type: 'button' }, 'Reload');
+    ui.filter = h('input', { type: 'search', placeholder: 'Filter lines', 'aria-label': 'Filter lines' });
+    ui.download = h('button', { type: 'button', title: 'Download all lines (as filtered)' }, 'Download');
     ui.status = h('span', { class: 'status', role: 'status' });
-    ui.pre = h('pre', { tabindex: '0' });
+    ui.sizer = h('div', { class: 'sizer' });
+    ui.rows = h('pre', { class: 'rows' });
+    ui.empty = h('div', { class: 'empty' });
+    ui.viewport = h('div', { class: 'viewport', tabindex: '0', role: 'log', 'aria-label': 'Log output' }, ui.sizer, ui.rows, ui.empty);
 
     ui.tail.value = String(prefs.get('tail', 500));
     ui.timestamps.checked = prefs.get('timestamps', false);
@@ -97,13 +123,24 @@ class ReviewLogs extends HTMLElement {
     });
     ui.timestamps.addEventListener('change', () => {
       prefs.set('timestamps', ui.timestamps.checked);
-      this.#renderAll();
+      this.#render();
     });
     ui.follow.addEventListener('change', () => {
       prefs.set('follow', ui.follow.checked);
       ui.follow.checked ? this.#follow() : this.#stopPolling();
     });
     ui.reload.addEventListener('click', () => this.#start());
+    ui.filter.addEventListener('input', () => {
+      clearTimeout(this.#filterTimer);
+      this.#filterTimer = setTimeout(() => {
+        this.#buffer.setFilter(ui.filter.value);
+        this.#render({ toBottom: true });
+        this.#updated();
+      }, 150);
+    });
+    ui.download.addEventListener('click', () => this.#download());
+    ui.viewport.addEventListener('scroll', () => this.#scheduleRender(), { passive: true });
+    new ResizeObserver(() => this.#scheduleRender()).observe(ui.viewport);
 
     this.attachShadow({ mode: 'open' }).append(
       h('style', {}, STYLE),
@@ -111,8 +148,8 @@ class ReviewLogs extends HTMLElement {
         ui.select, ui.tail,
         h('label', {}, ui.timestamps, 'Timestamps'),
         h('label', {}, ui.follow, 'Follow'),
-        ui.reload, ui.status),
-      ui.pre,
+        ui.reload, ui.filter, ui.download, ui.status),
+      ui.viewport,
     );
   }
 
@@ -199,7 +236,7 @@ class ReviewLogs extends HTMLElement {
   async #openStream(container, retry = true) {
     const url = new URL(this.getAttribute('stream'), location.href);
     url.searchParams.set('container', container);
-    const since = this.#lines.at(-1)?.ts;
+    const since = this.#buffer.lastTs;
     if (since) url.searchParams.set('since', since);
 
     const res = await fetch(url, {
@@ -226,29 +263,29 @@ class ReviewLogs extends HTMLElement {
     let end = null;
     try {
       const res = await this.#openStream(container);
-      this.#status(`live · ${this.#lines.length} lines`);
+      this.#live = true;
+      this.#updated();
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = '';
+      let rest = '';
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        buffer += value;
-        const parts = buffer.split('\n');
-        buffer = parts.pop();
-        for (const part of parts) {
-          if (!part) continue;
+        const split = splitNdjson(rest + value);
+        rest = split.rest;
+        for (const part of split.lines) {
           const msg = JSON.parse(part);
           if (msg.lines) {
             this.#append(msg.lines);
             this.#streamFailures = 0;
           }
+          if (msg.state) this.#state = msg.state;
           if (msg.end) end = msg.end;
-          const state = msg.state && msg.state !== 'running' ? ` · container ${msg.state}` : '';
-          if (msg.lines || msg.state) this.#status(`live · ${this.#lines.length} lines${state}`);
+          if (msg.lines || msg.state) this.#updated();
         }
       }
       if (!end) throw new Error('stream interrupted');
     } catch (e) {
+      this.#live = false;
       if (abort.signal.aborted) return;
       if (e instanceof TokenError) {
         this.#fail(e);
@@ -263,13 +300,14 @@ class ReviewLogs extends HTMLElement {
       }
       end = null;
     }
+    this.#live = false;
     if (abort.signal.aborted) return;
 
     // Reopen: right away after the time limit, after a pause if the container stopped or on errors
     let delay = 0;
     if (end === 'container stopped') {
       delay = 5000;
-      this.#status(`${this.#lines.length} lines · container stopped, waiting for it to start`);
+      this.#status(`${this.#buffer.view.length} lines · container stopped, waiting for it to start`);
     } else if (end === null) {
       delay = 2000 * this.#streamFailures;
       this.#status(`Live stream interrupted, reconnecting …`, true);
@@ -293,8 +331,8 @@ class ReviewLogs extends HTMLElement {
     }
     this.#renderSelect();
     if (!this.#containers.length) {
-      this.#lines = [];
-      this.#ui.pre.replaceChildren(h('span', { class: 'empty' }, 'No containers found for this environment.'));
+      this.#buffer.clear();
+      this.#render({ empty: 'No containers found for this environment.' });
       this.#status('');
       return;
     }
@@ -304,14 +342,15 @@ class ReviewLogs extends HTMLElement {
   /** Loads the last N lines of the selected container. */
   async #load() {
     this.#stopPolling();
-    this.#lines = [];
-    this.#ui.pre.replaceChildren();
+    this.#buffer.clear();
+    this.#render({ empty: '' });
     this.#status('Loading …');
     try {
       const data = await this.#api(this.getAttribute('logs'), { container: this.#ui.select.value, tail: this.#ui.tail.value });
-      this.#lines = data.lines;
-      this.#renderAll();
-      this.#updated(data);
+      this.#buffer.replace(data.lines);
+      this.#state = data.state;
+      this.#render({ toBottom: true });
+      this.#updated();
     } catch (e) {
       if (e.name === 'AbortError') return;
       this.#fail(e);
@@ -324,7 +363,7 @@ class ReviewLogs extends HTMLElement {
   async #poll() {
     this.#stopPolling();
     if (!this.#ui.follow.checked || document.hidden || !this.#ui.select.value) return;
-    const since = this.#lines.at(-1)?.ts;
+    const since = this.#buffer.lastTs;
     if (!since) {
       // Nothing to continue from yet: load the last lines again a bit later
       this.#pollTimer = setTimeout(() => this.#load(), POLL_SECONDS * 1000);
@@ -333,7 +372,8 @@ class ReviewLogs extends HTMLElement {
     try {
       const data = await this.#api(this.getAttribute('logs'), { container: this.#ui.select.value, tail: 5000, since });
       this.#append(data.lines);
-      this.#updated(data);
+      this.#state = data.state;
+      this.#updated();
     } catch (e) {
       if (e.name === 'AbortError') return;
       this.#fail(e);
@@ -371,38 +411,64 @@ class ReviewLogs extends HTMLElement {
     if (this.#containers.some((c) => c.container === wanted)) this.#ui.select.value = wanted;
   }
 
-  #format(line) {
-    return `${this.#ui.timestamps.checked && line.ts ? `${line.ts} ` : ''}${line.text}\n`;
+  // --- Virtual scrolling ---------------------------------------------------------------------
+
+  #scheduleRender() {
+    if (this.#frame === null) this.#frame = requestAnimationFrame(() => this.#render());
   }
 
-  #renderAll() {
-    const pre = this.#ui.pre;
-    if (this.#lines.length > MAX_LINES) this.#lines = this.#lines.slice(-MAX_LINES);
-    if (!this.#lines.length) {
-      pre.replaceChildren(h('span', { class: 'empty' }, 'No log output.'));
-      return;
-    }
-    pre.textContent = this.#lines.map((l) => this.#format(l)).join('');
-    pre.scrollTop = pre.scrollHeight;
+  /**
+   * Renders only the lines in view (plus some above and below). The sizer gives the scroll area
+   * the height of all lines and the width of the longest one.
+   */
+  #render({ toBottom = false, empty = null } = {}) {
+    if (this.#frame !== null) cancelAnimationFrame(this.#frame);
+    this.#frame = null;
+    const { viewport, sizer, rows } = this.#ui;
+    const view = this.#buffer.view;
+    const timestamps = this.#ui.timestamps.checked;
+
+    const width = this.#buffer.maxWidth + (timestamps ? TIMESTAMP_WIDTH : 0);
+    sizer.style.height = `${view.length * LINE_HEIGHT + 2 * PADDING}px`;
+    sizer.style.width = `calc(${width}ch + 24px)`;
+    if (toBottom) viewport.scrollTop = viewport.scrollHeight;
+
+    const { first, last } = visibleRange(view.length, Math.max(0, viewport.scrollTop - PADDING), viewport.clientHeight, LINE_HEIGHT);
+    rows.style.transform = `translateY(${PADDING + first * LINE_HEIGHT}px)`;
+    let text = '';
+    for (let i = first; i < last; i++) text += `${formatLine(view[i], timestamps)}\n`;
+    rows.textContent = text;
+
+    if (empty !== null) this.#emptyText = empty;
+    else if (!view.length) this.#emptyText = this.#buffer.lines.length ? 'No lines match the filter.' : 'No log output.';
+    this.#ui.empty.textContent = view.length ? '' : this.#emptyText;
   }
 
   #append(lines) {
     if (!lines.length) return;
-    const pre = this.#ui.pre;
-    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-    const wasEmpty = !this.#lines.length;
-    this.#lines.push(...lines);
-    if (wasEmpty || this.#lines.length > MAX_LINES) {
-      this.#renderAll();
-      return;
-    }
-    pre.append(lines.map((l) => this.#format(l)).join(''));
-    if (atBottom) pre.scrollTop = pre.scrollHeight;
+    const viewport = this.#ui.viewport;
+    const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 2 * LINE_HEIGHT;
+    const dropped = this.#buffer.append(lines);
+    // Lines dropped at the top would shift the content: keep what the reader looks at in place
+    if (dropped && !atBottom) viewport.scrollTop -= dropped * LINE_HEIGHT;
+    this.#render({ toBottom: atBottom });
   }
 
-  #updated(data) {
-    const state = data.state && data.state !== 'running' ? ` · container ${data.state}` : '';
-    this.#status(`${this.#lines.length} lines · updated ${new Date().toLocaleTimeString('en-GB')}${state}`);
+  #download() {
+    const name = `${this.#ui.select.value || 'logs'}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
+    const url = URL.createObjectURL(new Blob([this.#buffer.text(this.#ui.timestamps.checked)], { type: 'text/plain' }));
+    const link = h('a', { href: url, download: name });
+    this.shadowRoot.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  }
+
+  #updated() {
+    const { view, lines } = this.#buffer;
+    const count = this.#buffer.filter ? `${view.length} of ${lines.length} lines` : `${lines.length} lines`;
+    const state = this.#state && this.#state !== 'running' ? ` · container ${this.#state}` : '';
+    this.#status(`${this.#live ? 'live · ' : ''}${count}${this.#live ? '' : ` · updated ${new Date().toLocaleTimeString('en-GB')}`}${state}`);
   }
 
   #status(text, error = false) {

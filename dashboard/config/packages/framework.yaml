@@ -23,3 +23,13 @@ framework:
 when@test:
     framework:
         test: true
+        # Gateway and Mercure hub are answered by App\Tests\Support\FakeHttp
+        http_client:
+            mock_response_factory: App\Tests\Support\FakeHttp
+
+    services:
+        App\Tests\Support\FakeHttp:
+            public: true
+        # Expected errors (404, 401, …) would otherwise be written to stderr
+        logger:
+            class: Psr\Log\NullLogger

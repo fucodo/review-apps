@@ -134,7 +134,7 @@ final class LogsController extends AbstractController
     }
 
     /**
-     * Live log lines as NDJSON, see handle_logs_stream() in gateway/index.php.
+     * Live log lines as NDJSON, see handle_logs_stream() in gateway/gateway.php.
      * ?container=<name>&since=<timestamp of the last line already shown>
      */
     #[Route('/api/logs/stream', name: 'api_logs_stream', methods: ['GET'])]

@@ -10,6 +10,7 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\DependencyInjection\Attribute\Target;
@@ -42,6 +43,11 @@ final class PublishEventsCommand extends Command
         parent::__construct();
     }
 
+    protected function configure(): void
+    {
+        $this->addOption('once', null, InputOption::VALUE_NONE, 'Follow one event stream and exit when it ends (debugging, tests)');
+    }
+
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         if (\strlen($this->publisherKey) < 32) {
@@ -54,7 +60,15 @@ final class PublishEventsCommand extends Command
             try {
                 $this->follow($output);
                 $this->failures = 0;
+                if ($input->getOption('once')) {
+                    return Command::SUCCESS;
+                }
             } catch (ExceptionInterface|\JsonException|\RuntimeException $e) {
+                if ($input->getOption('once')) {
+                    $output->writeln('<error>'.$e->getMessage().'</error>');
+
+                    return Command::FAILURE;
+                }
                 ++$this->failures;
                 $this->logger->warning('Event stream interrupted: {message}', ['message' => $e->getMessage()]);
                 $output->writeln(\sprintf('<comment>%s Event stream interrupted: %s</comment>', date('c'), $e->getMessage()));

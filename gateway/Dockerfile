@@ -9,8 +9,9 @@ RUN printf 'opcache.validate_timestamps=0\nexpose_php=0\nvariables_order=EGPCS\n
 ENV SERVER_NAME=:8080 \
     CADDY_GLOBAL_OPTIONS="admin off" \
     FRANKENPHP_CONFIG="max_threads 64"
-# index.php answers every request (unknown paths fall back to it), nothing else is served
-COPY index.php /app/public/index.php
+# public/index.php answers every request (unknown paths fall back to it), nothing else is served
+COPY gateway.php /app/gateway.php
+COPY public/index.php /app/public/index.php
 # The Docker socket is made accessible via group_add (its GID differs per host), see docker-compose.yml
 USER www-data
 EXPOSE 8080
